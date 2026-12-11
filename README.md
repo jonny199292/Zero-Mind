@@ -45,6 +45,17 @@ Most AI coding workflows suffer from three recurring problems:
 │   SQLite (WAL)  │  Rust Cold Cache (Power-Fail Safe)  │  Debug Metrics  │
 └─────────────────────────────────────────────────────────────────────────┘
 
+P2P & Community Master-Mind (PoC)
+Instead of locking collective debugging knowledge inside proprietary corporate silos, Zero-Mind explores a decentralized, community-first knowledge network inspired by P2P consensus and reciprocal sharing:
+
+API-Key-Gated Community Access: Community nodes connect using an issued Community API Key (zm_live_...). Every lookup and contribution is logged with caller identity (key_id), requested error signature hash, and timestamp (who asked for what and when) to enforce fair rate limits, audit usage, and prevent bulk scraping.
+
+Proof-of-Verification Consensus: Proposed fixes enter a pending pool and only reach global VERIFIED status after independent nodes reproduce the fix and confirm passing execution—preventing single-source poisoning.
+
+Immutable Hash-Linked Entries: Approved error signatures and remediation steps are hashed (SHA-256) into an append-only ledger so cached snapshots cannot be silently tampered with.
+
+Reciprocal Priority (Tit-for-Tat): Nodes that contribute verified, scrubbed fixes earn higher lookup quotas and peer priority; pure leeching or scraping behavior is throttled automatically.
+
 Key Features
 1. Auto-Learned Issues & Verified Fixes (issues.db)
 Automatic Failure Capture: Hooks into tool failures (e.g., PostToolUseFailure), session transcripts, and adapter runs.
