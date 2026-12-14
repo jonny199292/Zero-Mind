@@ -18,7 +18,8 @@ export const WIN_PARTS = [
   "$ErrorActionPreference='SilentlyContinue'",
   '$m=@(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory | Select-Object Name,DedicatedUsage)',
   '$e=@(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine | Where-Object { $_.UtilizationPercentage -gt 0 } | Select-Object Name,UtilizationPercentage)',
-  "$c=@(Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0*' | Where-Object { $_.'HardwareInformation.qwMemorySize' } | ForEach-Object { @{ name=$_.DriverDesc; bytes=$_.'HardwareInformation.qwMemorySize' } })",
+  // from the cards that are there to their driver keys: a card taken out leaves its key behind
+  "$c=@(Get-CimInstance Win32_VideoController | ForEach-Object { $k=(Get-ItemProperty -LiteralPath ('HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\'+$_.PNPDeviceID)).Driver; if ($k) { Get-ItemProperty -LiteralPath ('HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\'+$k) } } | Where-Object { $_.'HardwareInformation.qwMemorySize' } | ForEach-Object { @{ name=$_.DriverDesc; bytes=$_.'HardwareInformation.qwMemorySize' } })",
 ];
 export const WIN_QUERY = [...WIN_PARTS, '@{mem=$m;eng=$e;cards=$c} | ConvertTo-Json -Compress -Depth 3'].join('; ');
 

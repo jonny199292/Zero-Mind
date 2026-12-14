@@ -112,8 +112,8 @@ export class Cluster {
     return loadNodes(this.env).nodes.filter((n) => n.enabled);
   }
 
-  async #look() {
-    if (this.now() - this.asked < this.healthMs) return;
+  async #look({ fresh = false } = {}) {
+    if (!fresh && this.now() - this.asked < this.healthMs) return;
     this.asked = this.now();
     await Promise.all(this.nodes().map(async (node) => {
       try {
@@ -179,7 +179,7 @@ export class Cluster {
     const blender = t.payloads.some(isPart);
     if (blender && !this.canSplit()) throw bad('a split frame is put together here: tick Blender renders on this PC');
     const split = blender || t.payloads.some(isSeed);
-    await this.#look();
+    await this.#look({ fresh: true }); // a job's members are fixed here: who was added a moment ago belongs too
     const hashes = new Map();
     for (const file of new Set(t.payloads.flatMap((p) => p.inputs.map((i) => i.file)))) hashes.set(file, await this.#store(file));
     const chunks = t.payloads.map(({ on, want, ...p }, i) => ({
