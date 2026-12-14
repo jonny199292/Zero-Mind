@@ -14,6 +14,13 @@ export function isTailnet(host) {
   const m = /^100\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(String(host ?? ''));
   return !!m && Number(m[1]) >= 64 && Number(m[1]) <= 127 && Number(m[2]) <= 255 && Number(m[3]) <= 255;
 }
+/** A home network address (RFC 1918). Used only where "lan" was switched on by hand: the link is not encrypted there. */
+export function isPrivate(host) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(String(host ?? ''));
+  if (!m || m.slice(1).some((n) => Number(n) > 255)) return false;
+  const [a, b] = [Number(m[1]), Number(m[2])];
+  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
 export const isLocal = (host) => host === '127.0.0.1' || host === 'localhost' || host === '::1';
 
 /** This computer's Tailscale address, or null. */

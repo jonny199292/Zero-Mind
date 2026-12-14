@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { VERSION } from '../../version.js';
 import { HttpError, isLocal, isTailnet, tailnetAddress, tokenFrom, WORKER_PORT } from '../common.js';
-import { join } from '../pair/tailscale.js';
+import { join, refusal } from '../pair/tailscale.js';
 import { offers, setOffer } from './offer.js';
 import { startPage } from './page.js';
 import { loadWorkerConfig, startWorker } from './server.js';
@@ -38,6 +38,30 @@ export function openBrowser(url, { env = process.env, platform = process.platfor
   child.unref?.();
 }
 
+/** The user's Startup folder: what Windows runs at sign-in. Null elsewhere. */
+function startupDir({ env = process.env, platform = process.platform } = {}) {
+  return platform === 'win32' && env.APPDATA ? path.join(env.APPDATA, 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup') : null;
+}
+
+/** "Start with Windows": one small script in `dir` that opens this folder's Porneste.cmd minimized. */
+export function autostart(dir, root) {
+  const file = path.join(dir, 'aihub-worker.cmd');
+  const text = [
+    '@echo off',
+    'rem aihub worker: starts at sign-in. Untick it on the worker page, or delete this file.',
+    'chcp 65001 >nul',
+    `cd /d "${path.resolve(root).replaceAll('%', '%%')}" || exit /b`,
+    'set AIHUB_NO_BROWSER=1',
+    'start "aihub worker" /min cmd /d /c .\\Porneste.cmd',
+    '',
+  ].join('\r\n');
+  return {
+    // only when it points here: a moved folder shows as unticked
+    get: () => fs.existsSync(file) && fs.readFileSync(file, 'utf8') === text,
+    set: (on) => (on ? fs.writeFileSync(file, text) : fs.rmSync(file, { force: true })),
+  };
+}
+
 /** The page of a copy that already runs from this folder, or null. */
 async function running(pageFile) {
   try {
@@ -53,12 +77,13 @@ async function running(pageFile) {
  * root: the folder with Porneste.cmd; app: the folder of the running program. Returns a handle whose
  * `done` resolves to the exit code, or {done} at once when this folder already runs.
  */
-export async function runPortable({ root, app, open = openBrowser, print = console.log, address = tailnetAddress, port, every = 5000 }) {
+export async function runPortable({ root, app, open = openBrowser, print = console.log, address = tailnetAddress, blocked = refusal, port, every = 5000, awake = null, startup = startupDir() }) {
   const data = path.join(root, 'data');
   const file = path.join(data, 'worker.json');
   const pageFile = path.join(data, 'page.json');
   const autoFile = path.join(data, 'auto-update');
   fs.mkdirSync(data, { recursive: true });
+  const atSignIn = startup ? autostart(startup, root) : null;
 
   const already = await running(pageFile);
   if (already) {
@@ -93,6 +118,11 @@ export async function runPortable({ root, app, open = openBrowser, print = conso
       trouble = 'Tailscale nu e conectat. Pornesc singur când e gata.';
       return confirm(); // not the program's fault
     }
+    const why = !local && (await blocked());
+    if (why) {
+      trouble = `Tailscale e folosit de alt utilizator Windows, asa ca worker-ul nu poate afla cine cere. (${why})`;
+      return confirm();
+    }
     if (!cfg) initConfig(file, { listen: ip, workDir: path.join(root, 'work'), ...(port !== undefined && { port }) });
     else if (!local && isTailnet(cfg.cfg.listen) && cfg.cfg.listen !== ip) {
       // another account or a new address: listen where this PC is now
@@ -100,7 +130,7 @@ export async function runPortable({ root, app, open = openBrowser, print = conso
     }
     cfg = loadWorkerConfig(file);
     if (cfg.problems.length) throw new Error(cfg.problems.join('; '));
-    worker = await startWorker({ cfg: cfg.cfg, log: (m) => print(`${new Date().toTimeString().slice(0, 8)} ${m}`) });
+    worker = await startWorker({ cfg: cfg.cfg, awake, log: (m) => print(`${new Date().toTimeString().slice(0, 8)} ${m}`) });
     trouble = null;
     confirm();
   }
@@ -150,9 +180,18 @@ export async function runPortable({ root, app, open = openBrowser, print = conso
     }
   }
 
+  /** A new Tailscale address (another network, a new invitation): listen there instead. */
+  async function moved() {
+    if (!worker) return;
+    const { listen } = loadWorkerConfig(file).cfg;
+    const ip = address();
+    if (ip && isTailnet(listen) && ip !== listen) await stop();
+  }
+
   async function tick() {
     if (ended || working) return;
     try {
+      await serial(moved);
       await serial(start);
     } catch (e) {
       trouble = `Worker-ul nu porneste: ${e.message}`;
@@ -171,7 +210,7 @@ export async function runPortable({ root, app, open = openBrowser, print = conso
   const pass = (key) => (body) => need().owner(...key.split(' '), body);
   const routes = {
     'GET /state': async () => ({
-      version: VERSION, trouble, working, noTailscale, auto: fs.existsSync(autoFile), update: offered?.version ?? null,
+      version: VERSION, trouble, working, noTailscale, auto: fs.existsSync(autoFile), autostart: atSignIn?.get() ?? null, update: offered?.version ?? null,
       worker: worker ? await worker.owner('GET', '/state') : null,
       requests: worker ? (await worker.owner('GET', '/requests')).requests : [],
       peers: worker ? (await worker.owner('GET', '/peers')).peers : [],
@@ -196,6 +235,10 @@ export async function runPortable({ root, app, open = openBrowser, print = conso
     'POST /auto': ({ on }) => {
       if (on) fs.writeFileSync(autoFile, '');
       else fs.rmSync(autoFile, { force: true });
+    },
+    'POST /autostart': ({ on }) => {
+      if (!atSignIn) throw new HttpError(409, 'numai pe Windows');
+      atSignIn.set(!!on);
     },
     'POST /update': apply,
     'POST /join': async ({ key }) => {

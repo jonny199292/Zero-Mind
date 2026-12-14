@@ -16,6 +16,7 @@
 //   DELETE /items/<id>             stop it if running, delete its folder and the files ComfyUI wrote for it
 //   GET  /check/down?mb=n, PUT /check/up   the link check: n MB of data, or a body counted and dropped
 //   POST /pause {now?}, POST /resume
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -23,9 +24,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { runProcess } from '../../adapters/run.js';
 import { borrowEnv } from '../../gpu/borrow.js';
+import { exposedNotice, otherFirewall } from '../../gpu/firewall.js';
 import { Lender, LUPINE_PORT, RELAY_PORT } from '../../gpu/lender.js';
 import { gpuSampler } from '../../gpu/stats.js';
 import { installed } from '../../gpu/lupine.js';
+import { dedicatedCards } from '../../llm/borrow.js';
 import { installed as llama, probeRpc } from '../../llm/install.js';
 import { RPC_PORT, RPC_RELAY_PORT } from '../../llm/pins.js';
 import { dataDir as magnitudeDir, DEFAULT_URL as MAGNITUDE_URL, summary as magnitudeSummary } from '../../magnitude/client.js';
@@ -33,7 +36,7 @@ import { VERSION } from '../../version.js';
 import { workerLog } from '../pair/log.js';
 import { PairError, Peers, PROTO } from '../pair/peers.js';
 import { whois as tailscaleWhois } from '../pair/tailscale.js';
-import { bearer, hashFile, HttpError, ID_RE, inside, isLocal, isTailnet, listFiles, NAME_RE, readJson, readToken, sameToken, sendJson, SHA_RE, tokenFrom, WORKER_PORT } from '../common.js';
+import { bearer, hashFile, HttpError, ID_RE, inside, isLocal, isPrivate, isTailnet, listFiles, NAME_RE, readJson, readToken, sameToken, sendJson, SHA_RE, tokenFrom, WORKER_PORT } from '../common.js';
 import { BlobCache } from './cache.js';
 import { Comfy } from './comfy.js';
 import { buildStep, stepProblems } from './steps.js';
@@ -60,6 +63,8 @@ export function loadWorkerConfig(file) {
     comfy: raw.comfy ?? null, steps: raw.steps ?? {}, tags: Array.isArray(raw.tags) ? raw.tags.map(String) : [],
     gpu: null, gpuClient: raw.gpu?.client ? path.resolve(dir, raw.gpu.client) : null, rpc: null, magnitude: null,
     pairing: raw.pairing !== false, // "pairing": false takes no new requests
+    lan: raw.lan === true, // "lan": true lets it listen on the home network, without encryption
+    keepAwake: raw.keepAwake !== false, // "keepAwake": false lets the PC sleep while the worker runs
   };
   // "magnitude": true reports this PC's Magnitude to the dispatcher's Magnitude page
   if (raw.magnitude) {
@@ -77,16 +82,26 @@ export function loadWorkerConfig(file) {
   }
   if (raw.gpu?.lend) {
     const exe = raw.gpu.lupine ? path.resolve(dir, raw.gpu.lupine) : installed().serverExe;
-    cfg.gpu = { lend: true, exe, port: Number(raw.gpu.port ?? RELAY_PORT), serverPort: Number(raw.gpu.serverPort ?? LUPINE_PORT) };
+    cfg.gpu = { lend: true, exe, port: Number(raw.gpu.port ?? RELAY_PORT), serverPort: Number(raw.gpu.serverPort ?? LUPINE_PORT), portBlocked: raw.gpu.portBlocked === true };
     if (!exe || !fs.existsSync(exe)) problems.push('gpu.lend: no Lupine server here: run `aihub gpu install --server`, or set gpu.lupine');
   }
   if (!ID_RE.test(String(cfg.id ?? ''))) problems.push('id: letters, digits, - and _ only');
-  if (!isTailnet(cfg.listen) && !isLocal(cfg.listen)) problems.push(`listen must be this PC's Tailscale address (100.64.0.0/10) or 127.0.0.1, not ${cfg.listen}`);
+  if (!isTailnet(cfg.listen) && !isLocal(cfg.listen) && !(cfg.lan && isPrivate(cfg.listen))) {
+    problems.push(`listen must be this PC's Tailscale address (100.64.0.0/10) or 127.0.0.1 (a home network address only with "lan": true), not ${cfg.listen}`);
+  }
   for (const [n, d] of Object.entries(cfg.steps)) problems.push(...stepProblems(n, d));
   return { cfg, problems };
 }
 
-export async function startWorker({ cfg, log: print = () => {}, sampleGpu = gpuSampler(), whois = tailscaleWhois, now = Date.now }) {
+const printed = (exe) => new Promise((resolve) => {
+  try {
+    execFile(exe, ['--help'], { windowsHide: true, timeout: 30_000 }, (e, out, err) => resolve(`${out}\n${err}`));
+  } catch {
+    resolve('');
+  }
+});
+
+export async function startWorker({ cfg, log: print = () => {}, sampleGpu = gpuSampler(), whois = tailscaleWhois, now = Date.now, firewall = otherFirewall, awake = null }) {
   const token = tokenFrom(cfg.tokenFile);
   // peers, the log and the owner's local door live next to the token
   const stateDir = path.dirname(cfg.tokenFile);
@@ -117,14 +132,19 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = gpuS
       fs.writeFileSync(lendsFile, lends.map((l) => JSON.stringify(l) + '\n').join(''));
     } catch {}
   };
-  const lender = cfg.gpu?.lend
+  // fail closed: a port without a login is not offered where we cannot tell that it is blocked
+  const other = cfg.gpu?.lend && !cfg.gpu.portBlocked ? await firewall() : '';
+  if (other) log(exposedNotice(other, cfg.gpu.serverPort));
+  const lender = cfg.gpu?.lend && !other
     ? new Lender({ onSession: noted('lupine'), exe: cfg.gpu.exe, listen: cfg.listen, port: cfg.gpu.port, serverPort: cfg.gpu.serverPort, logFile: path.join(cfg.workDir, 'lupine.log'), log })
     : null;
+  // only the dedicated cards are lent (--help loads the backends, which print what each card is)
+  const lentCards = cfg.rpc ? dedicatedCards(await printed(cfg.rpc.exe)) : [];
   // llama.cpp's rpc-server has no password: it listens on loopback only, and the relay lets one PC in at a time
   const rpc = cfg.rpc
     ? new Lender({
       onSession: noted('rpc'), exe: cfg.rpc.exe, listen: cfg.listen, port: cfg.rpc.port, serverPort: cfg.rpc.serverPort, maxBorrowers: 1, probe: probeRpc, label: 'rpc', serverName: 'llama.cpp rpc-server',
-      args: ['-H', '127.0.0.1', '-p', String(cfg.rpc.serverPort), '-c'], env: { LLAMA_CACHE: path.join(cfg.workDir, 'rpc-cache') }, logFile: path.join(cfg.workDir, 'rpc.log'), log,
+      args: ['-H', '127.0.0.1', '-p', String(cfg.rpc.serverPort), '-c', ...(lentCards.length ? ['-d', lentCards.join(',')] : [])], env: { LLAMA_CACHE: path.join(cfg.workDir, 'rpc-cache') }, logFile: path.join(cfg.workDir, 'rpc.log'), log,
     })
     : null;
   const borrowSteps = Object.entries(cfg.steps).filter(([, d]) => d?.borrowGpu).map(([n]) => n);
@@ -145,6 +165,10 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = gpuS
   const syncLender = () => Promise.all([lender, rpc].map((l) => l?.sync({ paused: paused(), now: pausedNow() }).catch((e) => log(`${l.label}: ${e.message}`))));
   const busy = () => [...items.values()].filter((i) => i.state === 'running').length;
 
+  // while it can be asked for work the PC does not go to sleep; paused (or "keepAwake": false), it may
+  const stayAwake = () => awake?.set(cfg.keepAwake !== false && !paused());
+  stayAwake();
+
   // every few seconds: free ComfyUI's memory when paused or idle, and drop finished items nobody fetched
   const timer = setInterval(() => {
     const p = paused();
@@ -154,6 +178,7 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = gpuS
     }
     wasPaused = p;
     syncLender();
+    stayAwake();
     for (const i of items.values()) if (i.ended && Date.now() - i.ended > KEEP_DONE_MS) remove(i.id);
   }, 2000);
   timer.unref();
@@ -242,7 +267,7 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = gpuS
         const servers = Array.isArray(body.gpu?.servers) ? body.gpu.servers : [];
         const ok = (a) => {
           const m = /^(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})$/.exec(String(a));
-          return !!m && Number(m[2]) <= 65535 && (isTailnet(m[1]) || (isLocal(cfg.listen) && isLocal(m[1])));
+          return !!m && Number(m[2]) <= 65535 && (isTailnet(m[1]) || (cfg.lan && isPrivate(m[1])) || (isLocal(cfg.listen) && isLocal(m[1])));
         };
         if (!servers.length || !servers.every(ok)) throw new HttpError(409, 'no GPU to borrow', { busy: true });
         env = borrowEnv(servers, { clientDir: cfg.gpuClient ?? installed().clientDir }).env;
@@ -508,6 +533,7 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = gpuS
     lender, rpc, peers, owner,
     close: () => new Promise((r) => {
       clearInterval(timer);
+      awake?.set(false);
       const lenders = [lender?.close(), rpc?.close()];
       for (const id of [...items.keys()]) remove(id);
       rmQuiet(adminFile);

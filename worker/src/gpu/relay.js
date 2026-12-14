@@ -1,13 +1,14 @@
 // The guard in front of Lupine's server, which has no login: a TCP relay that listens only on the given (Tailscale)
-// address, refuses other networks, counts borrowers and bytes, and can stop new borrowers or cut everyone.
+// address (or a home network one, when the worker was told "lan": true), refuses other networks, counts borrowers and bytes, and can stop new borrowers or cut everyone.
 import net from 'node:net';
-import { isLocal, isTailnet } from '../swarm/common.js';
+import { isLocal, isPrivate, isTailnet } from '../swarm/common.js';
 
 export const clientIp = (a) => String(a ?? '').replace(/^::ffff:/i, '');
 
 export function startRelay({ listen, port, target, log = () => {}, allow, maxBorrowers = Infinity, onSession = () => {}, now = Date.now }) {
   const local = isLocal(listen); // a test relay on 127.0.0.1 takes only loopback; a real one only the tailnet
-  const permitted = allow ?? ((ip) => (local ? isLocal(ip) : isTailnet(ip)));
+  const home = isPrivate(listen);
+  const permitted = allow ?? ((ip) => (local ? isLocal(ip) : home ? isPrivate(ip) : isTailnet(ip)));
   const socks = new Map(); // client socket -> { ip, up }
   const bytes = { in: 0, out: 0 };
   const clients = new Map(); // ip -> { since, in, out }, while it has a connection open

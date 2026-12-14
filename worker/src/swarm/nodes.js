@@ -1,19 +1,20 @@
 // The dispatcher's list of workers (<data>/swarm/nodes.json) and the calls it makes to them.
 //   { "nodes": [ { "id": "andrei-pc", "url": "http://100.64.0.12:7790", "tokenFile": "tokens/andrei-pc",
 //                  "slots": 1, "tags": ["nvidia"], "enabled": true } ] }
-// tokenFile is relative to <data>/swarm. A worker's address must be on Tailscale (100.64.0.0/10) or this PC.
+// tokenFile is relative to <data>/swarm. A worker's address must be on Tailscale (100.64.0.0/10) or this PC;
+// a home network one is taken only for a node added with --lan (no encryption there).
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { writeAtomic } from '../jobs/checkpoint.js';
 import { resolvePaths } from '../paths.js';
-import { hashFile, ID_RE, isLocal, isTailnet, readToken } from './common.js';
+import { hashFile, ID_RE, isLocal, isPrivate, isTailnet, readToken } from './common.js';
 
 export const swarmDir = (env = process.env) => path.join(resolvePaths({ env }).dir, 'swarm');
 export const nodesFile = (env) => path.join(swarmDir(env), 'nodes.json');
 
 /** Why a worker URL is refused, or null. */
-export function urlRefusal(url) {
+export function urlRefusal(url, { lan = false } = {}) {
   let u;
   try {
     u = new URL(url);
@@ -21,6 +22,7 @@ export function urlRefusal(url) {
     return 'not a URL';
   }
   if (u.protocol !== 'http:') return 'must be http:// (Tailscale already encrypts the link)';
+  if (lan && isPrivate(u.hostname)) return null;
   if (!isTailnet(u.hostname) && !isLocal(u.hostname)) return `${u.hostname} is not a Tailscale address (100.64.0.0/10) or this PC`;
   return null;
 }
@@ -41,7 +43,7 @@ export function loadNodes(env = process.env) {
       errors.push(`node ${n?.id}: bad id`);
       continue;
     }
-    const why = urlRefusal(n.url);
+    const why = urlRefusal(n.url, { lan: n.lan === true });
     if (why) {
       errors.push(`node ${n.id}: ${why}`);
       continue;
@@ -59,9 +61,9 @@ export function loadNodes(env = process.env) {
 }
 
 /** Adds or replaces a node in nodes.json, its token in a private file. */
-export function saveNode(env, { id, url, token, slots, tags, enabled }) {
+export function saveNode(env, { id, url, token, slots, tags, enabled, lan }) {
   if (!ID_RE.test(String(id ?? ''))) throw new Error('bad node id: letters, digits, - and _');
-  const why = urlRefusal(url);
+  const why = urlRefusal(url, { lan });
   if (why) throw new Error(`url ${why}`);
   if (!/^\S{32,}$/.test(String(token ?? ''))) throw new Error('the token must be the one aihub-worker printed (64 characters)');
   const dir = swarmDir(env);
@@ -72,7 +74,7 @@ export function saveNode(env, { id, url, token, slots, tags, enabled }) {
     raw = JSON.parse(fs.readFileSync(nodesFile(env), 'utf8'));
   } catch {}
   const list = (raw.nodes ?? []).filter((n) => n.id !== id);
-  list.push({ id, url, tokenFile: `tokens/${id}`, slots: slots ?? 1, tags: tags ?? [], enabled: enabled !== false });
+  list.push({ id, url, tokenFile: `tokens/${id}`, slots: slots ?? 1, tags: tags ?? [], enabled: enabled !== false, ...(lan && { lan: true }) });
   writeAtomic(nodesFile(env), { ...raw, nodes: list });
 }
 

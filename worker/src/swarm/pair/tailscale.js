@@ -33,8 +33,19 @@ export async function devices({ run = output } = {}) {
 }
 
 /** Joins the network of whoever made this one-off key. The key goes in a file: a command line is readable by others. */
-export async function join(keyFile, { run = output } = {}) {
-  await run(['up', `--auth-key=file:${keyFile}`, '--timeout=30s'], 40_000);
+export async function join(keyFile, { run = output, platform = process.platform } = {}) {
+  // on Windows the connection would drop with the last program that asked for it, unless unattended
+  await run(['up', `--auth-key=file:${keyFile}`, '--timeout=30s', ...(platform === 'win32' ? ['--unattended'] : [])], 40_000);
+}
+
+/** Why this Windows user may not talk to Tailscale (someone else's session holds it), or null. */
+export async function refusal({ run = output } = {}) {
+  try {
+    await run(['status', '--json']);
+    return null;
+  } catch (e) {
+    return /server mode|not allowed|401|access is denied/i.test(e.message) ? e.message : null;
+  }
 }
 
 /** The account and device name behind a Tailscale address, or null. */

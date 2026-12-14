@@ -24,7 +24,8 @@ const HTML = `<!doctype html>
 <input id="blenderPath" placeholder="calea către blender.exe (gol: cel găsit)"><small id="blenderNote"></small>
 <label><input type="checkbox" id="comfy"> ComfyUI</label>
 <input id="comfyPath" placeholder="folderul ComfyUI (cel cu input și output)"><small id="comfyNote"></small>
-<label><input type="checkbox" id="auto"> Actualizează singur, fără să întrebe</label></section>
+<label><input type="checkbox" id="auto"> Actualizează singur, fără să întrebe</label>
+<label id="autostartRow" hidden><input type="checkbox" id="autostart"> Pornește odată cu Windows, cu fereastra minimizată</label></section>
 <section><h2>Jurnal</h2><pre id="log"></pre></section>
 <script src="/app.js"></script></html>`;
 
@@ -114,6 +115,8 @@ function client() {
     const o = s.offers;
     for (const id of ['gpu', 'blender', 'comfy', 'auto']) $(id).disabled = busy || !!s.working || (id !== 'auto' && !o);
     $('auto').checked = s.auto;
+    $('autostartRow').hidden = s.autostart === null;
+    if (!busy) $('autostart').checked = !!s.autostart;
     if (o && !busy) {
       $('gpu').checked = o.gpu;
       $('blender').checked = !!o.blender;
@@ -128,6 +131,7 @@ function client() {
     $(what).onchange = (e) => act('/offer', { what, on: e.target.checked, path: ($(what + 'Path') || {}).value || undefined });
   }
   $('auto').onchange = (e) => act('/auto', { on: e.target.checked });
+  $('autostart').onchange = (e) => act('/autostart', { on: e.target.checked });
   $('update').onclick = () => act('/update');
   $('stop').onclick = async () => {
     if (!confirm('Oprești worker-ul?')) return;

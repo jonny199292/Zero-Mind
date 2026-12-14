@@ -18,7 +18,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { keepAwake } from '../src/awake.js';
 import { hasNvidiaDriver } from '../src/gpu/borrow.js';
+import { exposedNotice, otherFirewall } from '../src/gpu/firewall.js';
 import { LUPINE_PORT, RELAY_PORT } from '../src/gpu/lender.js';
 import { installed } from '../src/gpu/lupine.js';
 import { resolvePaths } from '../src/paths.js';
@@ -76,18 +78,20 @@ function records() {
 }
 
 /** Checks what lending needs and prints the rule that keeps Lupine's port off the network. It changes nothing. */
-function gpuSetup(cfg) {
+async function gpuSetup(cfg) {
   const i = installed();
   const exe = cfg.gpu?.exe ?? i.serverExe;
   const port = cfg.gpu?.serverPort ?? LUPINE_PORT;
   console.log(`lending in worker.json: ${cfg.gpu?.lend ? 'on' : 'off: add "gpu": { "lend": true }'}`);
   console.log(`Lupine server: ${exe && fs.existsSync(exe) ? exe : 'not installed: aihub gpu install --server'}`);
   console.log(`NVIDIA driver: ${hasNvidiaDriver() ? 'found' : 'NOT found: only a PC with an NVIDIA GPU can lend'}`);
-  if (process.platform === 'win32') {
+  const other = await otherFirewall();
+  if (other) console.log(cfg.gpu?.portBlocked ? `${other} is the firewall here; "portBlocked": true says TCP ${port} is blocked in it` : exposedNotice(other, port));
+  else if (process.platform === 'win32') {
     const has = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', `[bool](Get-NetFirewallRule -DisplayName '${RULE}' -ErrorAction SilentlyContinue)`], { encoding: 'utf8', windowsHide: true, timeout: 30_000 });
     console.log(`firewall rule "${RULE}": ${has.stdout?.trim() === 'True' ? 'present' : 'MISSING. Run this once in an Administrator PowerShell:'}`);
     if (has.stdout?.trim() !== 'True') console.log(`  New-NetFirewallRule -DisplayName '${RULE}' -Direction Inbound -Protocol TCP -LocalPort ${port} -Action Block`);
-  } else {
+  } else if (process.platform !== 'win32') {
     console.log(`block Lupine's port from the network once (it stays reachable on this PC):\n  sudo iptables -I INPUT ! -i lo -p tcp --dport ${port} -j DROP`);
   }
   console.log(`then add the Tailscale ACL port ${cfg.gpu?.port ?? RELAY_PORT} (docs/gpu.md), and check from the dispatcher's PC: aihub swarm check ${cfg.id}`);
@@ -114,14 +118,14 @@ async function main() {
     const root = path.resolve(o.root);
     // everything it writes and fetches stays in the folder
     process.env.AIHUB_HOME = path.join(root, 'data');
-    const r = await runPortable({ root, app: path.dirname(path.dirname(fileURLToPath(import.meta.url))) });
+    const r = await runPortable({ root, app: path.dirname(path.dirname(fileURLToPath(import.meta.url))), awake: keepAwake({ log: console.log }) });
     for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => r.end?.(0));
     process.exit(await r.done);
   }
   if (cmd === 'token') return console.log(tokenFrom(load().tokenFile, { create: false }));
   if (cmd === 'start') {
     const cfg = load();
-    const w = await startWorker({ cfg, log: (m) => console.log(`${new Date().toTimeString().slice(0, 8)} ${m}`) });
+    const w = await startWorker({ cfg, awake: keepAwake({ log: console.log }), log: (m) => console.log(`${new Date().toTimeString().slice(0, 8)} ${m}`) });
     const stop = () => w.close().then(() => process.exit(0));
     process.on('SIGINT', stop);
     process.on('SIGTERM', stop);
