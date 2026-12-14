@@ -19,6 +19,7 @@
 //   POST /cluster/jobs/<job>                 a job's ledger, both ways (src/swarm/cluster)
 //   GET  /cluster/jobs/<job>/files/<n>[/<name>]   the results of a piece kept here
 //   POST /emergency {reason}, DELETE /emergency   stop what runs and go first, for an hour
+//   POST /cluster/session {id, leftMs}       an invitation to a timed session (the owner here answers)
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -27,6 +28,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { runProcess } from '../../adapters/run.js';
 import { borrowEnv } from '../../gpu/borrow.js';
+import { writeAtomic } from '../../jobs/checkpoint.js';
 import { exposedNotice, otherFirewall } from '../../gpu/firewall.js';
 import { Lender, LUPINE_PORT, RELAY_PORT } from '../../gpu/lender.js';
 import { installed } from '../../gpu/lupine.js';
@@ -41,11 +43,14 @@ import { whois as tailscaleWhois } from '../pair/tailscale.js';
 import { Cluster } from '../cluster/engine.js';
 import { active, itemId } from '../cluster/ledger.js';
 import { Line } from '../cluster/line.js';
+import { Sessions } from '../cluster/session.js';
+import { homeMacs } from '../wol.js';
 import { usageSampler } from '../usage.js';
 import { bearer, hashFile, HttpError, ID_RE, inside, isLocal, isPrivate, isTailnet, listFiles, NAME_RE, readJson, readToken, sameToken, sendJson, SHA_RE, tokenFrom, WORKER_PORT } from '../common.js';
 import { BlobCache } from './cache.js';
 import { Comfy } from './comfy.js';
-import { buildStep, stepProblems } from './steps.js';
+import { APP, buildStep, stepProblems } from './steps.js';
+import { upgradeSteps } from './offer.js';
 
 const GB = 1024 ** 3;
 const IDLE_FREE_MS = 5 * 60_000;
@@ -66,7 +71,7 @@ export function loadWorkerConfig(file) {
   const cfg = {
     id: raw.id, listen: raw.listen ?? '127.0.0.1', port: Number(raw.port ?? WORKER_PORT), slots: Math.max(1, Math.min(8, Number(raw.slots) || 1)),
     tokenFile: path.resolve(dir, raw.tokenFile ?? 'token'), workDir: path.resolve(dir, raw.workDir ?? 'work'), cacheMaxBytes: (Number(raw.cacheMaxGb) || 20) * GB,
-    comfy: raw.comfy ?? null, steps: raw.steps ?? {}, tags: Array.isArray(raw.tags) ? raw.tags.map(String) : [],
+    comfy: raw.comfy ?? null, steps: upgradeSteps(raw.steps ?? {}), tags: Array.isArray(raw.tags) ? raw.tags.map(String) : [],
     gpu: null, gpuClient: raw.gpu?.client ? path.resolve(dir, raw.gpu.client) : null, rpc: null, magnitude: null,
     pairing: raw.pairing !== false, // "pairing": false takes no new requests
     lan: raw.lan === true, // "lan": true lets it listen on the home network, without encryption
@@ -108,7 +113,7 @@ const printed = (exe) => new Promise((resolve) => {
   }
 });
 
-export async function startWorker({ cfg, log: print = () => {}, sampleGpu = null, usage = sampleGpu ? null : usageSampler({ dir: cfg.workDir }), whois = tailscaleWhois, now = Date.now, firewall = otherFirewall, awake = null, env = process.env, cluster: clusterOptions = {} }) {
+export async function startWorker({ cfg, sessionGraceMs = 5 * 60_000, log: print = () => {}, sampleGpu = null, usage = sampleGpu ? null : usageSampler({ dir: cfg.workDir }), whois = tailscaleWhois, now = Date.now, firewall = otherFirewall, awake = null, env = process.env, cluster: clusterOptions = {} }) {
   const token = tokenFrom(cfg.tokenFile);
   // peers, the log and the owner's local door live next to the token
   const stateDir = path.dirname(cfg.tokenFile);
@@ -125,10 +130,12 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = null
   const lendsFile = path.join(cfg.workDir, 'lends.jsonl');
   // this PC's name in cluster ledgers: made once, stays with the folder
   const uidFile = path.join(stateDir, 'uid');
-  if (!fs.existsSync(uidFile)) fs.writeFileSync(uidFile, crypto.randomBytes(12).toString('hex'));
+  if (!fs.existsSync(uidFile)) writeAtomic(uidFile, null, crypto.randomBytes(12).toString('hex'));
   const uid = fs.readFileSync(uidFile, 'utf8').trim();
   const resultsDir = path.join(cfg.workDir, 'results');
   const line = new Line({ now });
+  const sessions = new Sessions({ dir: stateDir, now });
+  const allowWake = path.join(stateDir, 'allow-wake'); // there when the owner lets accepted PCs wake this one
   let cluster = null;
   // an emergency stop asked by another PC (or this one): { uid, name, reason, until }
   const emergencyFile = path.join(stateDir, 'emergency.json');
@@ -191,8 +198,20 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = null
   const busy = () => [...items.values()].filter((i) => i.state === 'running').length;
 
   // while it can be asked for work the PC does not go to sleep; paused (or "keepAwake": false), it may
-  const stayAwake = () => awake?.set(cfg.keepAwake !== false && !paused());
+  const stayAwake = () => awake?.set(sessions.active || (cfg.keepAwake !== false && !paused()));
   stayAwake();
+
+  /** Stops what a session still runs here: at once when the owner leaves it, after a grace when its time is up. */
+  function overdue(grace = sessionGraceMs) {
+    for (const it of items.values()) {
+      if (it.state !== 'running' || !it.session) continue;
+      const left = sessions.left(it.session);
+      if (left !== null && left > -grace) continue;
+      it.preempted = true;
+      it.ac.abort();
+      journal.add('session', `item ${it.id} stopped: the session is over`);
+    }
+  }
 
   // every few seconds: free ComfyUI's memory when paused or idle, and drop finished items nobody fetched
   const timer = setInterval(() => {
@@ -204,6 +223,7 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = null
     wasPaused = p;
     syncLender();
     stayAwake();
+    overdue();
     for (const i of items.values()) if (i.ended && Date.now() - i.ended > KEEP_DONE_MS) remove(i.id);
   }, 2000);
   timer.unref();
@@ -253,7 +273,7 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = null
       id: cfg.id, version: VERSION, paused: paused(), busy: busy(), slots: cfg.slots, tags: cfg.tags,
       uid, alwaysOn: cfg.alwaysOn, emergency: emergency(), line: line.length,
       gpu: c?.gpu ?? null, vramFreeMb: c?.vramFreeMb ?? null, cpu: cpu(), cards, comfy: comfy ? { up: !!c?.up, objectInfoHash: infoHash } : null,
-      steps: Object.keys(cfg.steps), cacheBytes: cache.bytes(),
+      steps: Object.keys(cfg.steps), parts: !!cfg.steps['blender-render']?.partArgs, cacheBytes: cache.bytes(),
       ...(borrowSteps.length ? { borrowSteps } : {}),
       ...(lender ? { lend: { ...(await lender.health()), serverPort: cfg.gpu.serverPort } } : {}),
       ...(rpc ? { rpc: await rpc.health() } : {}),
@@ -278,7 +298,8 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = null
       if (!job?.local.direct || !cluster.member(job, me.uid) || !active(job)) throw new HttpError(403, 'this PC has no such job from its submitter');
       const c = job.chunks.find((x) => itemId(job, x) === id);
       if (!c || c.state !== 'queued') throw new HttpError(400, 'no such piece to make');
-      piece = { job: job.id, n: c.n, uid: job.uid };
+      if (job.session && !sessions.allows(job.session.id, c.payload.kind === 'step' ? c.payload.type : 'comfy')) throw new HttpError(403, 'this PC is not in that session, or does not give that in it');
+      piece = { job: job.id, n: c.n, uid: job.uid, session: job.session?.id };
       body = { id, kind: c.payload.kind, type: c.payload.type, args: c.payload.args, workflow: c.payload.workflow, inputs: c.payload.inputs };
     }
     const { kind } = body;
@@ -342,7 +363,7 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = null
     fs.mkdirSync(inDir, { recursive: true });
     fs.mkdirSync(outDir, { recursive: true });
     if (kind === 'step') for (const i of inputs) placeInput(cache.file(i.sha256), path.join(inDir, i.as));
-    const it = { id, kind, owner: me.id, piece, requester, state: 'running', started: Date.now(), ac: new AbortController(), outputs: [], written: [], copied: [], shas: inputs.map((i) => i.sha256) };
+    const it = { id, kind, owner: me.id, piece, requester, session: piece?.session, state: 'running', started: Date.now(), ac: new AbortController(), outputs: [], written: [], copied: [], shas: inputs.map((i) => i.sha256) };
     for (const s of it.shas) cache.pin(s);
     items.set(id, it);
     const what = `item ${id} (${kind}${kind === 'step' ? ` ${body.type}` : ''})`;
@@ -529,6 +550,11 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = null
       const m = req.method;
       if (m === 'GET' && url.pathname === '/health') {
         const h = await health({ stats: url.searchParams.has('stats'), debug: me.legacy && url.searchParams.has('debug') });
+        // the answer to an invitation, and how to wake this PC: for accepted PCs that said who they are
+        if (me.uid && !me.legacy) {
+          h.session = sessions.answersFor(me.uid);
+          if (fs.existsSync(allowWake)) h.macs = homeMacs();
+        }
         // who else borrowed is not a paired PC's business
         if (!me.legacy && h.lends) h.lends = h.lends.filter((l) => String(l.from).replace(/^::ffff:/, '') === addressOf(req));
         return sendJson(res, 200, h);
@@ -537,7 +563,7 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = null
       if (m === 'POST' && url.pathname === '/token') {
         const { token: fresh } = await readJson(req);
         if (!/^[0-9a-f]{64}$/.test(String(fresh ?? ''))) throw new HttpError(400, 'a token is 64 hex characters');
-        if (me.legacy) fs.writeFileSync(nextFile, fresh + '\n', { mode: 0o600 });
+        if (me.legacy) writeAtomic(nextFile, null, fresh + '\n');
         else peers.next(me.id, fresh);
         return sendJson(res, 200, { ok: true });
       }
@@ -564,6 +590,15 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = null
           return sendJson(res, 200, cluster.receive(body, me.uid));
         }
         if (m === 'GET' && parts[3] === 'files' && parts.length >= 5) return await results(req, res, me, parts);
+      }
+      if (m === 'POST' && url.pathname === '/cluster/session') {
+        if (!me.uid || me.legacy) throw new HttpError(403, 'only an accepted PC invites');
+        const body = await readJson(req, 4096);
+        const known = sessions.invites.some((x) => x.id === body.id);
+        const out = sessions.invite(body, { uid: me.uid, name: me.name });
+        if (!known) journal.add('session', `${me.name} asks this PC into a session of ${Math.round(body.leftMs / 60000)} min`, { peer: me.id, login: me.login });
+        overdue();
+        return sendJson(res, 200, out);
       }
       if (url.pathname === '/emergency' && (m === 'POST' || m === 'DELETE')) {
         if (!me.uid) throw new HttpError(403, 'this PC does not know which one you are');
@@ -618,10 +653,50 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = null
   const port = server.address().port;
   await syncLender();
 
+  /** Puts the parts of a frame together with this PC's own Blender (blender/join.py). */
+  async function joinParts(out, files, sceneSha) {
+    const def = cfg.steps['blender-render'];
+    if (!def) throw new Error('joining the parts needs Blender ticked on this PC');
+    const dir = fs.mkdtempSync(path.join(cfg.workDir, 'join-'));
+    try {
+      const scene = path.join(dir, 'scene.blend');
+      placeInput(cache.file(sceneSha), scene);
+      const tmp = path.join(dir, 'joined.png');
+      const r = await runProcess({ cmd: def.cmd, args: ['-b', '--factory-startup', '--disable-autoexec', scene, '--python-exit-code', '1', '-P', path.join(APP, 'src/swarm/worker/blender/join.py'), '--', tmp, ...files], cwd: dir, timeoutMs: 10 * 60_000 });
+      if (r.exit !== 0 || !fs.existsSync(tmp)) throw new Error(`the parts could not be joined${r.errors?.[0] ? `: ${r.errors[0]}` : ''}`);
+      fs.copyFileSync(tmp, out);
+    } finally {
+      rmQuiet(dir);
+    }
+  }
+
+  /** An MP4 from the frames of a finished job, made here with Blender (blender/video.py). */
+  async function makeVideo(id, fps) {
+    const def = cfg.steps['blender-render'];
+    if (!def) throw new HttpError(409, 'a video is made with Blender: tick Blender renders on this PC');
+    const out = cluster.jobs.get(id)?.local.out;
+    if (!out || !fs.existsSync(out)) throw new HttpError(404, 'no results of that job here');
+    const frames = fs.readdirSync(out).filter((f) => /_frame_\d+\.(png|jpg|jpeg|exr|tif|tiff)$/i.test(f)).sort((a, b) => Number(/_frame_(\d+)\./.exec(a)[1]) - Number(/_frame_(\d+)\./.exec(b)[1])).map((f) => path.join(out, f));
+    if (frames.length < 2) throw new HttpError(409, 'a video needs at least two frames');
+    const video = path.join(out, 'video.mp4');
+    const r = await runProcess({ cmd: def.cmd, args: ['-b', '--factory-startup', '--disable-autoexec', '--python-exit-code', '1', '-P', path.join(APP, 'src/swarm/worker/blender/video.py'), '--', video, String(Math.max(1, Math.min(120, Math.trunc(fps)))), ...frames], cwd: out, timeoutMs: 30 * 60_000 });
+    if (r.exit !== 0 || !fs.existsSync(video)) throw new HttpError(500, `the video could not be made${r.errors?.[0] ? `: ${r.errors[0]}` : ''}`);
+    return { video, frames: frames.length };
+  }
+
   cluster = new Cluster({
-    dir: stateDir, uid, name: cfg.id, alwaysOn: cfg.alwaysOn, self: { url: `http://${cfg.listen}:${port}`, token: () => readToken(cfg.tokenFile) }, cache, resultsDir, env, log, now, ...clusterOptions,
+    dir: stateDir, uid, sessions, join: (out, files, sceneSha) => joinParts(out, files, sceneSha), canSplit: () => !!cfg.steps['blender-render']?.partArgs, name: cfg.id, alwaysOn: cfg.alwaysOn, self: { url: `http://${cfg.listen}:${port}`, token: () => readToken(cfg.tokenFile) }, cache, resultsDir, env, log, now, ...clusterOptions,
   });
   const OWNER = { id: 'owner', legacy: true, uid, name: cfg.id };
+
+  /** What this PC can give to a session. */
+  const offered = () => [...Object.keys(cfg.steps), ...(comfy ? ['comfy'] : [])];
+  const note = (text) => (journal.add('session', text), stayAwake());
+  const sessionView = () => ({
+    mine: sessions.open && { id: sessions.open.id, until: sessions.open.until, joined: cluster.peers().filter((p) => p.session.some((x) => x.id === sessions.open.id)).map((p) => ({ name: p.id, give: p.session.find((x) => x.id === sessions.open.id).give })) },
+    invites: sessions.invites.filter((x) => x.until > now() && x.state !== 'refused'),
+    offered: offered(), allowWake: fs.existsSync(allowWake),
+  });
 
   // What only the owner of this PC may do: used by the door below and by the local page (page.js)
   const owner = async (method, pathname, body = {}) => {
@@ -632,7 +707,7 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = null
       'POST /refuse': () => peers.refuse(body.id),
       'GET /peers': () => ({ peers: peers.list() }),
       'GET /usage': async () => ({ usage: (await usage?.()) ?? null }),
-      'GET /cluster': () => ({ uid, peers: cluster.peers(), jobs: cluster.list(), found: cluster.found, pairing: Object.fromEntries(cluster.pairing), emergency: emergency(), emergencies: !fs.existsSync(noEmergency) }),
+      'GET /cluster': () => ({ session: sessionView(), uid, peers: cluster.peers(), jobs: cluster.list(), found: cluster.found, pairing: Object.fromEntries(cluster.pairing), emergency: emergency(), emergencies: !fs.existsSync(noEmergency) }),
       'POST /cluster/find': () => cluster.search(),
       'POST /cluster/add': () => cluster.add(String(body.ip), { port: body.port }),
       'POST /cluster/remove': () => cluster.remove(String(body.id)),
@@ -640,6 +715,34 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = null
       'POST /cluster/job': () => cluster.control(String(body.id), body.action),
       'POST /cluster/emergency': () => cluster.emergency(String(body.uid), body.reason),
       'POST /cluster/lift': () => cluster.lift(String(body.uid)),
+      'GET /cluster/preview': () => ({ png: cluster.preview(String(body.id))?.toString('base64') ?? null }),
+      'POST /cluster/video': () => makeVideo(String(body.id), Number(body.fps) || 24),
+      'POST /session/start': async () => {
+        const s = sessions.start(Math.round(Number(body.minutes) * 60_000));
+        note(`session of ${body.minutes} min opened`);
+        await cluster.tick();
+        return s;
+      },
+      'POST /session/end': async () => {
+        sessions.end();
+        note('session ended by its owner');
+        await cluster.tick();
+        return { ended: true };
+      },
+      'POST /session/join': () => {
+        const i = sessions.join(String(body.id), body.give ?? offered(), offered());
+        note(`joined the session of ${i.name}, giving ${i.give.join(', ')}`);
+        return i;
+      },
+      'POST /session/refuse': () => (sessions.refuse(String(body.id)), { refused: true }),
+      'POST /session/leave': () => {
+        const i = sessions.leave(String(body.id));
+        overdue(0);
+        note(`left the session of ${i.name}`);
+        return { left: true };
+      },
+      'POST /wake': () => cluster.wake(String(body.id)),
+      'POST /wake/allow': () => (body.on ? fs.writeFileSync(allowWake, '') : fs.rmSync(allowWake, { force: true }), { allowWake: !!body.on }),
       'POST /emergency': () => setEmergency(OWNER, body.reason),
       'POST /emergency/lift': () => liftEmergency(OWNER),
       'POST /emergency/allow': () => (body.on ? fs.rmSync(noEmergency, { force: true }) : fs.writeFileSync(noEmergency, ''), { emergencies: !!body.on }),

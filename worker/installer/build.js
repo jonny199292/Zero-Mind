@@ -53,7 +53,9 @@ export function workerFiles(base = root) {
     for (const m of fs.readFileSync(file, 'utf8').matchAll(/^\s*(?:import|export)\b[^'\n]*?\bfrom\s+'(\.[^']+)'|\bimport\(\s*'(\.[^']+)'\s*\)/gm)) walk(path.resolve(path.dirname(file), m[1] ?? m[2]));
   };
   walk(path.join(base, 'bin', 'aihub-worker.js'));
-  return [...seen, path.join(base, 'package.json')].map((f) => path.relative(base, f).split(path.sep).join('/')).sort();
+  // Blender's side of the program: run by Blender, so no import leads there
+  const scripts = ['gpu', 'part', 'join', 'video'].map((n) => path.join(base, 'src', 'swarm', 'worker', 'blender', `${n}.py`));
+  return [...seen, ...scripts, path.join(base, 'package.json')].map((f) => path.relative(base, f).split(path.sep).join('/')).sort();
 }
 
 /** A zip of those files: names read from base, or [name, bytes]. Fixed dates, so the same sources give the same bytes. */

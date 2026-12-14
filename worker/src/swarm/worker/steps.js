@@ -2,9 +2,14 @@
 // arguments; each argument must match its pattern, and {in:name} / {out} expand only inside the item's folder.
 //   "blender-render": { "cmd": "...blender.exe", "args": ["-b", "{in:scene.blend}", "-o", "{out}/f_####", "-f", "{frames}"],
 //                       "params": { "frames": "^[0-9]+(-[0-9]+)?$" }, "timeoutMin": 60 }
+// {app} is the folder of this program (it moves with an update). "partArgs" is the command line used instead
+// of "args" when the item carries "part" (a piece of one frame).
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { HttpError, NAME_RE } from '../common.js';
 
 const TOKEN = /\{(in:[^}]+|out|[A-Za-z_]\w{0,40})\}/g;
+export const APP = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 
 /** Checks a step type's definition once, at start. Returns a list of problems. */
 export function stepProblems(name, def) {
@@ -12,9 +17,10 @@ export function stepProblems(name, def) {
   if (!/^[a-z][\w-]{0,40}$/i.test(name)) bad.push(`step name ${name}`);
   if (!def || typeof def.cmd !== 'string' || !def.cmd) bad.push(`${name}: cmd`);
   if (!Array.isArray(def?.args) || def.args.some((a) => typeof a !== 'string')) bad.push(`${name}: args must be strings`);
-  for (const a of def?.args ?? []) {
+  if (def?.partArgs !== undefined && (!Array.isArray(def.partArgs) || def.partArgs.some((a) => typeof a !== 'string'))) bad.push(`${name}: partArgs must be strings`);
+  for (const a of [...(def?.args ?? []), ...(Array.isArray(def?.partArgs) ? def.partArgs : [])]) {
     for (const [, t] of String(a).matchAll(TOKEN)) {
-      if (t === 'out' || t.startsWith('in:')) continue;
+      if (t === 'out' || t === 'app' || t.startsWith('in:')) continue;
       if (typeof def.params?.[t] !== 'string') bad.push(`${name}: {${t}} has no pattern in params`);
     }
   }
@@ -44,6 +50,7 @@ export function buildStep(steps, type, args = {}, inputs = new Map(), out) {
   }
   const expand = (a) => a.replace(TOKEN, (_, t) => {
     if (t === 'out') return out;
+    if (t === 'app') return APP;
     if (t.startsWith('in:')) {
       const n = t.slice(3);
       if (!NAME_RE.test(n) || !inputs.has(n)) throw new HttpError(400, `${type} needs the input ${n}`);
@@ -52,5 +59,5 @@ export function buildStep(steps, type, args = {}, inputs = new Map(), out) {
     if (args[t] === undefined) throw new HttpError(400, `${type} needs the argument ${t}`);
     return String(args[t]);
   });
-  return { cmd: def.cmd, args: def.args.map(expand), timeoutMs: Math.max(1, Number(def.timeoutMin) || 60) * 60_000 };
+  return { cmd: def.cmd, args: (args.part !== undefined && def.partArgs ? def.partArgs : def.args).map(expand), timeoutMs: Math.max(1, Number(def.timeoutMin) || 60) * 60_000 };
 }

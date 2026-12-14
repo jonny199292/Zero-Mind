@@ -14,6 +14,10 @@ Nu se instalează nimic.
 
 **Trimite și tu de lucru:** pe pagină, **Caută PC-uri** și **Adaugă** (celălalt te acceptă), apoi alegi un fișier `.blend` și cadrele. Rezultatele vin în `rezultate`. Ca lucrarea să meargă mai departe și cu PC-ul tău închis, celelalte PC-uri trebuie să se fi adăugat și între ele. **Urgență** oprește pentru o oră ce rulează pe un PC și te pune în față: numai când chiar nu se poate aștepta.
 
+**Un cadru pe mai multe PC-uri:** alege „pe eșantioane” sau „pe fâșii”; vezi în pagină cum se curăță imaginea. Din cadrele unei animații, butonul **Video** face un MP4. Randările folosesc acum placa video.
+
+**Sesiune de 1h / 3h:** unul pornește sesiunea, ceilalți apasă **Intru** pe pagina lor și aleg ce dau. La final nu mai primesc nimic.
+
 **Atenție la placa video:** cât e bifată, o poate folosi orice dispozitiv pe care regulile Tailscale îl lasă să ajungă la tine, nu doar cei acceptați.
 
 **Actualizări:** se ia numai o versiune mai nouă, semnată cu cheia din arhivă. Implicit întreabă. Dacă versiunea nouă nu pornește, se întoarce la cea veche.

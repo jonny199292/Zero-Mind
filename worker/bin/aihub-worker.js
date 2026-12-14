@@ -15,6 +15,7 @@
 //   aihub-worker add <tailscale address>     ask that PC to take this one's jobs (its owner accepts)
 //   aihub-worker submit <task.json>          send a job to the cluster (docs/cluster.md)
 //   aihub-worker jobs | job pause|resume|cancel <id>
+//   aihub-worker session [1|3|end|join <id>|refuse <id>|leave <id>]   a timed cluster session
 //   aihub-worker log [--lines n]  who asked for what, and what was done (tokens are never written there)
 // --config <file> picks another worker.json (default: <data>/worker/worker.json).
 import { spawnSync } from 'node:child_process';
@@ -148,6 +149,18 @@ async function main() {
     const r = await owner('POST', '/cluster/submit', { task: JSON.parse(fs.readFileSync(taskFile, 'utf8')), base: path.dirname(taskFile) }, 600_000);
     return console.log(`job ${r.job}: ${r.pieces} piece(s) on ${r.pcs} PC(s); results come to ${r.out}`);
   }
+  if (cmd === 'session') {
+    const minutes = { 1: 60, 3: 180 }[sub];
+    if (minutes) await owner('POST', '/session/start', { minutes }, 30_000);
+    else if (sub === 'end') await owner('POST', '/session/end', {}, 30_000);
+    else if (['join', 'refuse', 'leave'].includes(sub)) await owner('POST', `/session/${sub}`, { id: third });
+    else if (sub) throw new Error('usage: aihub-worker session [1 | 3 | end | join <id> | refuse <id> | leave <id>]');
+    const { session: s } = await owner('GET', '/cluster');
+    const till = (t) => new Date(t).toTimeString().slice(0, 5);
+    if (s.mine) console.log(`your session, until ${till(s.mine.until)}: ${s.mine.joined.map((j) => `${j.name} (${j.give.join(', ')})`).join(', ') || 'nobody joined yet'}`);
+    for (const i of s.invites) console.log(`${i.id}  ${i.state.padEnd(7)} ${i.name}, until ${till(i.until)}${i.give.length ? `, giving ${i.give.join(', ')}` : ''}`);
+    return s.mine || s.invites.length ? undefined : console.log('no session');
+  }
   if (cmd === 'jobs') {
     const { jobs } = await owner('GET', '/cluster');
     for (const j of jobs) console.log(`${j.id}  ${j.state.padEnd(10)} ${j.done}/${j.total}  ${j.title}${j.mine ? '' : ` (from ${j.from})`}${j.note ? `  [${j.note}]` : ''}`);
@@ -216,7 +229,7 @@ async function main() {
     return;
   }
   if (cmd === 'gpu' && sub === 'setup') return gpuSetup(load());
-  throw new Error(`unknown command ${cmd} (run, remove, init, start, pause, resume, status, token, requests, accept, reject, peers, revoke, offer, add, submit, jobs, job, log, gpu setup)`);
+  throw new Error(`unknown command ${cmd} (run, remove, init, start, pause, resume, status, token, requests, accept, reject, peers, revoke, offer, add, submit, jobs, job, session, log, gpu setup)`);
 }
 
 main().catch((e) => {

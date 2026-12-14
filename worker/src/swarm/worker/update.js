@@ -7,6 +7,7 @@
 //   data/unconfirmed      there until the new version has started
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { writeAtomic } from '../../jobs/checkpoint.js';
 import path from 'node:path';
 import { unzip } from '../../gpu/zip.js';
 import { VERSION } from '../../version.js';
@@ -70,6 +71,21 @@ export async function check({ source, publicKey }, current = VERSION) {
   return { version: m.version, sha256: file.sha256, size: file.size, source };
 }
 
+function flushTree(dir) {
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) flushTree(p);
+    else {
+      const fd = fs.openSync(p, 'r+');
+      try {
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+  }
+}
+
 /** Fetches the release into versions/<v> and marks it as the one to start next. Returns that folder. */
 export async function install(release, { root, data, app }) {
   const bytes = await get(release.source, 'worker.zip');
@@ -82,11 +98,12 @@ export async function install(release, { root, data, app }) {
   fs.writeFileSync(zip, bytes);
   fs.rmSync(to, { recursive: true, force: true });
   unzip(zip, to);
+  flushTree(to); // a power cut must not leave zeros where the new program is
   fs.rmSync(zip, { force: true });
   const before = path.relative(root, app).split(path.sep).join('\\');
-  fs.writeFileSync(path.join(data, 'previous.txt'), `${before}\r\n`);
-  fs.writeFileSync(path.join(data, 'unconfirmed'), release.version);
-  fs.writeFileSync(path.join(data, 'current.txt'), `${name}\r\n`);
+  writeAtomic(path.join(data, 'previous.txt'), null, `${before}\r\n`);
+  writeAtomic(path.join(data, 'unconfirmed'), null, release.version);
+  writeAtomic(path.join(data, 'current.txt'), null, `${name}\r\n`);
   return to;
 }
 

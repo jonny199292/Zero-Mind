@@ -20,10 +20,16 @@ const HTML = `<!doctype html>
 <section><h2>Prieteni</h2><table id="friends"></table></section>
 <section><h2>PC-urile la care trimit de lucru</h2>
 <table id="mine"></table><button id="find">Caută PC-uri</button><table id="found"></table></section>
+<section><h2>Sesiune de cluster</h2>
+<p id="sessionText"></p>
+<div class="bar"><button id="s1" hidden>Pornește 1 oră</button><button id="s3" hidden>Pornește 3 ore</button><button id="sEnd" hidden>Încheie acum</button></div>
+<table id="invites"></table>
+<small>În sesiune, lucrările pe care le trimiți merg la PC-urile care au intrat. La final nu se mai dau bucăți; cea în curs mai are cel mult 5 minute.</small>
+<label><input type="checkbox" id="wake"> Lasă PC-urile acceptate să mă trezească din somn (numai din aceeași rețea de acasă)</label></section>
 <section><h2>Lucrări</h2>
-<form id="render"><input id="blend" placeholder="calea fișierului .blend de pe acest PC"><input id="frames" placeholder="cadre: 1-240"><input id="chunk" placeholder="câte pe bucată: 10"><button>Trimite la randat</button></form>
+<form id="render"><input id="blend" placeholder="calea fișierului .blend de pe acest PC"><input id="frames" placeholder="cadre: 1-240"><input id="chunk" placeholder="câte pe bucată: 10"><select id="split"><option value="">cadre întregi</option><option value="samples">un cadru, pe eșantioane</option><option value="tiles">un cadru, pe fâșii</option></select><button>Trimite la randat</button></form>
 <small>Rezultatele ajung în folderul „rezultate” de lângă Porneste.cmd. Dacă închizi acest PC, celelalte continuă, dacă s-au adăugat și între ele.</small>
-<table id="jobs"></table></section>
+<table id="jobs"></table><figure id="live" hidden><img id="liveImg" alt="cadrul unit din părțile sosite"><figcaption id="liveText"></figcaption></figure></section>
 <section><h2>Ce ofer</h2>
 <label><input type="checkbox" id="gpu"> Placa video, pentru modele de limbaj (llama.cpp)</label>
 <small>Cât e bifată, o poate folosi orice dispozitiv pe care regulile Tailscale îl lasă să ajungă la tine, nu doar cei acceptați. Prima dată se descarcă llama.cpp.</small>
@@ -43,7 +49,7 @@ body{max-width:760px;margin:0 auto;padding:16px}
 h1{margin:0;font-size:1.3em}h2{font-size:1.05em;margin:22px 0 6px}
 .bar{display:flex;gap:8px}button,input{font:inherit;padding:4px 10px}
 input:not([type=checkbox]){width:100%;box-sizing:border-box}
-form{display:flex;gap:8px;flex-wrap:wrap}form button{white-space:nowrap}#render input:not(#blend){width:11em}
+form{display:flex;gap:8px;flex-wrap:wrap}select{font:inherit;padding:4px}figure{margin:10px 0}figure img{max-width:100%;display:block}form button{white-space:nowrap}#render input:not(#blend){width:11em}
 label{display:block;margin-top:10px}small{display:block;opacity:.7;margin:2px 0 4px}
 table{width:100%;border-collapse:collapse}td{padding:4px 8px 4px 0;border-bottom:1px solid #8884}td:last-child:not(:first-child){text-align:right}
 pre{max-height:260px;overflow:auto;border:1px solid #8884;padding:8px;font-size:12px}
@@ -85,9 +91,14 @@ function client() {
     if (!list.length) table.insertRow().insertCell().textContent = none;
     for (const item of list) {
       const tr = table.insertRow();
-      for (const text of cells(item)) tr.insertCell().textContent = text;
+      for (const text of cells(item)) {
+        const td = tr.insertCell();
+        if (text instanceof Node) td.append(text);
+        else td.textContent = text;
+      }
       const last = tr.insertCell();
-      for (const [label, run] of buttons) {
+      for (const [label, run, when] of buttons) {
+        if (when && !when(item)) continue;
         const b = document.createElement('button');
         b.textContent = label;
         b.onclick = () => run(item);
@@ -159,7 +170,7 @@ function client() {
   }
   use();
   setInterval(use, 5000);
-  const STATES = { running: 'lucrează', waiting: 'așteaptă', paused: 'pe pauză', done: 'gata', cancelled: 'anulată', 'ended with errors': 'gata, cu erori' };
+  const STATES = { running: 'lucrează', waiting: 'așteaptă', paused: 'pe pauză', done: 'gata', cancelled: 'anulată', 'session over': 'sesiune încheiată', 'ended with errors': 'gata, cu erori' };
   const note = (s) => (s || '').replace(/^waiting for (.*?), place (\d+) in line$/, 'așteaptă la $1 (al $2-lea la rând)').replace(/^waiting for /, 'așteaptă la ').replace(/ went away$/, ' nu mai răspunde');
   async function cluster() {
     if (stopped) return;
@@ -169,31 +180,75 @@ function client() {
     $('urgent').hidden = !e;
     if (e) $('urgentText').textContent = e.name + ': ' + e.reason + ' (până la ' + new Date(e.until).toLocaleTimeString('ro-RO') + ')';
     $('emergencies').checked = c.emergencies;
+    const s = c.session;
+    const hhmm = (t) => new Date(t).toLocaleTimeString('ro-RO', { hour: '2-digit', minute: '2-digit' });
+    $('s1').hidden = $('s3').hidden = !!s.mine;
+    $('sEnd').hidden = !s.mine;
+    $('sessionText').textContent = s.mine ? 'Sesiunea ta ține până la ' + hhmm(s.mine.until) + '. Au intrat: ' + (s.mine.joined.map((j) => j.name + ' (' + j.give.join(', ') + ')').join(', ') || 'nimeni încă') + '.' : '';
+    $('wake').checked = s.allowWake;
+    const gives = (i) => {
+      if (i.state === 'joined') return 'dai: ' + i.give.join(', ');
+      if (!s.offered.length) return 'bifează întâi ceva la „Ce ofer”';
+      const box = document.createElement('div');
+      for (const what of s.offered) {
+        const label = document.createElement('label');
+        const tick = document.createElement('input');
+        tick.type = 'checkbox';
+        tick.value = what;
+        tick.checked = true;
+        label.append(tick, ' ' + what);
+        box.append(label);
+      }
+      i.box = box;
+      return box;
+    };
+    rows('invites', s.invites, (i) => [i.name + (i.state === 'joined' ? ': ești în sesiune' : i.state === 'left' ? ': ai ieșit' : ' te invită'), 'până la ' + hhmm(i.until), gives(i)], [
+      ['Intru', (i) => act('/session/join', { id: i.id, give: [...i.box.querySelectorAll('input:checked')].map((x) => x.value) }), (i) => i.state !== 'joined' && s.offered.length],
+      ['Nu', (i) => act('/session/refuse', { id: i.id }), (i) => i.state === 'asked'],
+      ['Ies acum', (i) => act('/session/leave', { id: i.id }), (i) => i.state === 'joined'],
+    ], 'Nicio invitație.');
     rows('mine', c.peers, (p) => [p.id, !p.up ? 'nu răspunde' : !p.uid ? 'versiune veche' : p.emergency ? 'urgență: ' + p.emergency.name : p.paused ? 'în pauză' : p.busy ? 'lucrează' + (p.line ? ', ' + p.line + ' la rând' : '') : 'liber', p.offers.join(', ')], [
       ['Urgență', (p) => {
         const reason = prompt('Oprește ce rulează pe ' + p.id + ' și trece tu în față, pentru o oră. Numai în caz de urgență. De ce?');
         if (reason && reason.trim()) act('/cluster/emergency', { uid: p.uid, reason });
       }],
       ['Ridică', (p) => act('/cluster/lift', { uid: p.uid })],
+      ['Trezește', (p) => act('/wake', { id: p.id }), (p) => p.canWake],
       ['Scoate', (p) => confirm('Scoți ' + p.id + '?') && act('/cluster/remove', { id: p.id })],
     ], 'Niciun PC adăugat: apasă „Caută PC-uri”.');
     const asking = Object.entries(c.pairing).filter(([, p]) => p.state !== 'added').map(([ip, p]) => ({ ip, id: p.worker, text: p.state === 'waiting' ? 'cod ' + p.code + ': acceptă pe acel PC' : p.note }));
     const found = (c.found || []).filter((w) => !c.pairing[w.ip]).map((w) => ({ ip: w.ip, port: w.port, id: w.id, text: w.name, add: true }));
     rows('found', asking.concat(found), (w) => [w.id, w.ip, w.text], c.found ? [['Adaugă', (w) => act('/cluster/add', { ip: w.ip, port: w.port })]] : [], c.found ? 'Niciun alt PC cu aihub găsit.' : '');
-    rows('jobs', c.jobs, (j) => [j.title + (j.mine ? '' : ' (de la ' + j.from + ')'), STATES[j.state] || j.state, j.done + ' din ' + j.total + (j.failed ? ', ' + j.failed + ' eșuate' : ''), j.on.length ? 'pe ' + j.on.join(', ') : note(j.note)], [
+    rows('jobs', c.jobs, (j) => [j.title + (j.mine ? '' : ' (de la ' + j.from + ')'), STATES[j.state] || j.state, j.done + ' din ' + j.total + (j.failed ? ', ' + j.failed + ' eșuate' : ''), j.on.length ? 'pe ' + j.on.join(', ') : ['done', 'session over', 'ended with errors'].includes(j.state) ? j.made.map((m) => m.name + ': ' + m.pieces + ' în ' + m.seconds + ' s').join(', ') : note(j.note)], [
       ['Pauză', (j) => act('/cluster/job', { id: j.id, action: 'pause' })],
       ['Reia', (j) => act('/cluster/job', { id: j.id, action: 'resume' })],
-      ['Anulează', (j) => confirm('Anulezi „' + j.title + '”?') && act('/cluster/job', { id: j.id, action: 'cancel' })],
+      ['Anulează', (j) => confirm('Anulezi „' + j.title + '”?') && act('/cluster/job', { id: j.id, action: 'cancel' }), (j) => !['done', 'cancelled'].includes(j.state)],
+      ['Video', (j) => act('/cluster/video', { id: j.id }), (j) => j.mine && !j.split && j.done > 1 && ['done', 'session over', 'ended with errors'].includes(j.state)],
     ], 'Nicio lucrare.');
+    // the newest split frame of this PC, as far as it has come
+    const j = c.jobs.find((x) => x.mine && x.split);
+    const key = j ? j.id + ':' + j.split.joined : '';
+    if (j && j.split.error) show(j.split.error);
+    if (key === $('live').dataset.key) return;
+    const png = j && j.split.joined ? (await call('POST', '/cluster/preview', { id: j.id }).catch(() => null))?.png : null;
+    $('live').hidden = !png;
+    if (!png) return;
+    $('live').dataset.key = key;
+    $('liveImg').src = 'data:image/png;base64,' + png;
+    $('liveText').textContent = j.title + ': ' + j.split.joined + ' din ' + j.total + ' părți';
   }
   cluster();
   setInterval(cluster, 3000);
   $('find').onclick = () => act('/cluster/find', {});
+  $('s1').onclick = () => act('/session/start', { minutes: 60 });
+  $('s3').onclick = () => act('/session/start', { minutes: 180 });
+  $('sEnd').onclick = () => confirm('Închei sesiunea?') && act('/session/end', {});
+  $('wake').onchange = (e) => act('/wake/allow', { on: e.target.checked });
   $('urgentLift').onclick = () => act('/emergency/lift', {});
   $('emergencies').onchange = (e) => act('/emergency/allow', { on: e.target.checked });
   $('render').onsubmit = (e) => {
     e.preventDefault();
-    act('/cluster/render', { file: $('blend').value, frames: $('frames').value, size: $('chunk').value });
+    act('/cluster/render', { file: $('blend').value, frames: $('frames').value, size: $('chunk').value, split: $('split').value, parts: $('chunk').value });
   };
   for (const what of ['gpu', 'blender', 'comfy']) {
     $(what).onchange = (e) => act('/offer', { what, on: e.target.checked, path: ($(what + 'Path') || {}).value || undefined });
@@ -230,7 +285,7 @@ export async function startPage({ routes, port = 0 }) {
   const token = crypto.randomBytes(24).toString('hex');
   let host;
   const server = http.createServer(async (req, res) => {
-    res.setHeader('content-security-policy', "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'");
+    res.setHeader('content-security-policy', "default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'");
     res.setHeader('x-content-type-options', 'nosniff');
     res.setHeader('cache-control', 'no-store');
     try {

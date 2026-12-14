@@ -8,6 +8,25 @@ import { install, installed } from '../../llm/install.js';
 
 export const BLENDER_STEP = 'blender-render';
 
+// no scripts from a file someone else made: factory settings, auto-run off. gpu.py and part.py are ours.
+const SAFE = ['-b', '--factory-startup', '--disable-autoexec', '{in:scene.blend}', '--python-exit-code', '1'];
+const GPU = ['-P', '{app}/src/swarm/worker/blender/gpu.py'];
+const STOCK_BEFORE = ['-b', '--factory-startup', '--disable-autoexec', '{in:scene.blend}', '-o', '{out}/frame_####', '-f', '{frames}'];
+
+export const blenderStep = (cmd) => ({
+  cmd,
+  args: [...SAFE, ...GPU, '-o', '{out}/frame_####', '-f', '{frames}'],
+  partArgs: [...SAFE, ...GPU, '-P', '{app}/src/swarm/worker/blender/part.py', '--', '{out}', '{frames}', '{part}', '{mode}'],
+  params: { frames: '[0-9]+(\\.\\.[0-9]+)?', part: '[1-9][0-9]{0,2}/[1-9][0-9]{0,2}', mode: 'samples|tiles' },
+  timeoutMin: 60,
+});
+
+/** A Blender step this program wrote before (processor only, whole frames) becomes the present one. */
+export function upgradeSteps(steps) {
+  const def = steps?.[BLENDER_STEP];
+  return def && JSON.stringify(def.args) === JSON.stringify(STOCK_BEFORE) ? { ...steps, [BLENDER_STEP]: blenderStep(def.cmd) } : steps;
+}
+
 /** The newest Blender installed in the usual place, or null. */
 export function findBlender({ roots = [path.join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Blender Foundation')], exe = 'blender.exe' } = {}) {
   const found = [];
@@ -46,11 +65,7 @@ export async function setOffer(file, what, on, { path: folder, env = process.env
     if (on) {
       const exe = folder ?? blender();
       if (!exe || !fs.existsSync(exe)) throw new Error('Blender was not found on this PC: give the path of blender.exe');
-      // no scripts from a file someone else made: factory settings, auto-run off
-      raw.steps[BLENDER_STEP] = {
-        cmd: path.resolve(exe), args: ['-b', '--factory-startup', '--disable-autoexec', '{in:scene.blend}', '-o', '{out}/frame_####', '-f', '{frames}'],
-        params: { frames: '[0-9]+(\\.\\.[0-9]+)?' }, timeoutMin: 60,
-      };
+      raw.steps[BLENDER_STEP] = blenderStep(path.resolve(exe));
     } else delete raw.steps[BLENDER_STEP];
   } else if (what === 'comfy') {
     if (on) {

@@ -4,6 +4,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { writeAtomic } from '../../jobs/checkpoint.js';
 import { VERSION } from '../../version.js';
 import { HttpError, isLocal, isTailnet, tailnetAddress, tokenFrom, WORKER_PORT } from '../common.js';
 import { join, refusal } from '../pair/tailscale.js';
@@ -21,12 +22,12 @@ const DAY = 24 * 3600_000;
 export function initConfig(file, { listen, workDir, id, port = WORKER_PORT }) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const name = id ?? (process.env.COMPUTERNAME ?? process.env.HOSTNAME ?? 'worker').toLowerCase().replace(/[^\w-]/g, '-');
-  fs.writeFileSync(file, JSON.stringify({
+  writeAtomic(file, {
     id: name, listen, port, tokenFile: 'token', slots: 1, workDir, cacheMaxGb: 20, tags: [],
     comfy: null,
     steps: {},
     _help: 'comfy: { "url": "http://127.0.0.1:8188", "inputDir": "<ComfyUI>/input", "outputDir": "<ComfyUI>/output" }. steps: see docs/swarm.md. Only what is listed here can run on this PC.',
-  }, null, 2) + '\n');
+  });
   tokenFrom(path.join(path.dirname(file), 'token'));
   return name;
 }
@@ -107,7 +108,7 @@ export async function runPortable({ root, app, open = openBrowser, print = conso
     if (!cfg) initConfig(file, { listen: ip, workDir: path.join(root, 'work'), ...(port !== undefined && { port }) });
     else if (!local && isTailnet(cfg.cfg.listen) && cfg.cfg.listen !== ip) {
       // another account or a new address: listen where this PC is now
-      fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), listen: ip }, null, 2) + '\n');
+      writeAtomic(file, { ...JSON.parse(fs.readFileSync(file, 'utf8')), listen: ip });
     }
     cfg = loadWorkerConfig(file);
     if (cfg.problems.length) throw new Error(cfg.problems.join('; '));
@@ -194,18 +195,29 @@ export async function runPortable({ root, app, open = openBrowser, print = conso
     ...Object.fromEntries(['find', 'add', 'remove', 'job', 'emergency', 'lift'].map((k) => [`POST /cluster/${k}`, pass(`POST /cluster/${k}`)])),
     'POST /emergency/lift': pass('POST /emergency/lift'),
     'POST /emergency/allow': pass('POST /emergency/allow'),
+    ...Object.fromEntries(['/session/start', '/session/end', '/session/join', '/session/refuse', '/session/leave', '/wake', '/wake/allow'].map((p) => [`POST ${p}`, pass(`POST ${p}`)])),
     // a Blender render sent to the cluster; the results come to <folder>/rezultate
-    'POST /cluster/render': async ({ file: scene, frames, size }) => {
+    'POST /cluster/render': async ({ file: scene, frames, size, split, parts }) => {
       const m = /^\s*(\d+)\s*(?:(?:-|\.\.)\s*(\d+))?\s*$/.exec(String(frames ?? ''));
       if (!m) throw new HttpError(400, 'cadrele se scriu ca 1-240 sau 5');
       const blend = String(scene ?? '').trim().replace(/^"|"$/g, '');
       if (!/\.blend$/i.test(blend) || !fs.existsSync(blend)) throw new HttpError(400, 'scrie calea unui fisier .blend de pe acest PC');
+      const title = path.basename(blend, path.extname(blend));
+      // one frame in parts: more parts than PCs, so that a fast PC takes more of them and the picture is seen sooner
+      if (split === 'samples' || split === 'tiles') {
+        if (m[2] && m[2] !== m[1]) throw new HttpError(400, 'un singur cadru se imparte: scrie numarul lui');
+        const n = Math.max(2, Math.min(64, Math.trunc(Number(parts)) || 8));
+        const task = { kind: 'step', title: `${title} cadrul ${m[1]}`, step: { type: 'blender-render', args: { frames: m[1], mode: split }, vary: { param: 'part', values: Array.from({ length: n }, (_, k) => `${k + 1}/${n}`) }, inputs: [{ file: blend, as: 'scene.blend' }] } };
+        return need().owner('POST', '/cluster/submit', { task, base: root, outRoot: path.join(root, 'rezultate') });
+      }
       const task = {
-        kind: 'step', title: path.basename(blend, path.extname(blend)),
+        kind: 'step', title,
         step: { type: 'blender-render', args: { frames: `${m[1]}-${m[2] ?? m[1]}` }, split: { param: 'frames', size: Math.max(1, Math.trunc(Number(size) || 10)), sep: '..' }, inputs: [{ file: blend, as: 'scene.blend' }] },
       };
       return need().owner('POST', '/cluster/submit', { task, base: root, outRoot: path.join(root, 'rezultate') });
     },
+    'POST /cluster/preview': pass('GET /cluster/preview'),
+    'POST /cluster/video': pass('POST /cluster/video'),
     'GET /usage': async () => (worker ? worker.owner('GET', '/usage') : { usage: null }),
     'GET /state': async () => ({
       version: VERSION, trouble, working, noTailscale, auto: fs.existsSync(autoFile), autostart: atSignIn?.get() ?? null, update: offered?.version ?? null,

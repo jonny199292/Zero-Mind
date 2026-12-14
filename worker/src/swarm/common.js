@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { writeAtomic } from '../jobs/checkpoint.js';
 
 export const WORKER_PORT = 7790;
 export const SHA_RE = /^[0-9a-f]{64}$/;
@@ -57,7 +58,7 @@ export function tokenFrom(file, { create = true } = {}) {
   if (!create) throw new Error(`no token in ${file}`);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const t = crypto.randomBytes(32).toString('hex');
-  fs.writeFileSync(file, t + '\n', { mode: 0o600 });
+  writeAtomic(file, null, t + '\n');
   return t;
 }
 

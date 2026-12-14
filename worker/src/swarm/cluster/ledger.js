@@ -43,10 +43,12 @@ export function clean(raw) {
         n: i + 1, payload: p, state: ['done', 'failed'].includes(c.state) ? c.state : 'queued', epoch: Math.trunc(num(c.epoch)), attempts: Math.trunc(num(c.attempts)),
         avoid: Array.isArray(c.avoid) ? c.avoid.filter((x) => ID_RE.test(String(x))).slice(0, 64) : [],
         run: typeof c.run?.on === 'string' && ID_RE.test(c.run.on) ? { on: c.run.on, at: num(c.run.at) } : null,
-        by: typeof c.by === 'string' && ID_RE.test(c.by) ? c.by : null, at: num(c.at), files: cleanFiles(c.files), error: c.error ? String(c.error).slice(0, 300) : null,
+        by: typeof c.by === 'string' && ID_RE.test(c.by) ? c.by : null, at: num(c.at), took: num(c.took), files: cleanFiles(c.files), error: c.error ? String(c.error).slice(0, 300) : null,
       };
     }),
     ctl: Object.fromEntries(times.map((k) => [k, num(raw.ctl?.[k])])),
+    // sent in a timed session: only the PCs that joined it make pieces, and only while it lasts
+    ...(typeof raw.session?.id === 'string' && ID_RE.test(raw.session.id) && { session: { id: raw.session.id } }),
   };
 }
 
