@@ -16,6 +16,9 @@
 //   DELETE /items/<id>             stop it if running, delete its folder and the files ComfyUI wrote for it
 //   GET  /check/down?mb=n, PUT /check/up   the link check: n MB of data, or a body counted and dropped
 //   POST /pause {now?}, POST /resume
+//   POST /cluster/jobs/<job>                 a job's ledger, both ways (src/swarm/cluster)
+//   GET  /cluster/jobs/<job>/files/<n>[/<name>]   the results of a piece kept here
+//   POST /emergency {reason}, DELETE /emergency   stop what runs and go first, for an hour
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -35,6 +38,9 @@ import { VERSION } from '../../version.js';
 import { workerLog } from '../pair/log.js';
 import { PairError, Peers, PROTO } from '../pair/peers.js';
 import { whois as tailscaleWhois } from '../pair/tailscale.js';
+import { Cluster } from '../cluster/engine.js';
+import { active, itemId } from '../cluster/ledger.js';
+import { Line } from '../cluster/line.js';
 import { usageSampler } from '../usage.js';
 import { bearer, hashFile, HttpError, ID_RE, inside, isLocal, isPrivate, isTailnet, listFiles, NAME_RE, readJson, readToken, sameToken, sendJson, SHA_RE, tokenFrom, WORKER_PORT } from '../common.js';
 import { BlobCache } from './cache.js';
@@ -65,6 +71,7 @@ export function loadWorkerConfig(file) {
     pairing: raw.pairing !== false, // "pairing": false takes no new requests
     lan: raw.lan === true, // "lan": true lets it listen on the home network, without encryption
     keepAwake: raw.keepAwake !== false, // "keepAwake": false lets the PC sleep while the worker runs
+    alwaysOn: raw.alwaysOn === true, // "alwaysOn": true (a VPS): preferred to coordinate, keeps copies of results
   };
   // "magnitude": true reports this PC's Magnitude to the dispatcher's Magnitude page
   if (raw.magnitude) {
@@ -101,7 +108,7 @@ const printed = (exe) => new Promise((resolve) => {
   }
 });
 
-export async function startWorker({ cfg, log: print = () => {}, sampleGpu = null, usage = sampleGpu ? null : usageSampler({ dir: cfg.workDir }), whois = tailscaleWhois, now = Date.now, firewall = otherFirewall, awake = null }) {
+export async function startWorker({ cfg, log: print = () => {}, sampleGpu = null, usage = sampleGpu ? null : usageSampler({ dir: cfg.workDir }), whois = tailscaleWhois, now = Date.now, firewall = otherFirewall, awake = null, env = process.env, cluster: clusterOptions = {} }) {
   const token = tokenFrom(cfg.tokenFile);
   // peers, the log and the owner's local door live next to the token
   const stateDir = path.dirname(cfg.tokenFile);
@@ -116,6 +123,24 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = null
   let lastComfy = 0;
   // who borrowed, from when to when, how many bytes: one line each in <workDir>/lends.jsonl, the last 20 kept at hand
   const lendsFile = path.join(cfg.workDir, 'lends.jsonl');
+  // this PC's name in cluster ledgers: made once, stays with the folder
+  const uidFile = path.join(stateDir, 'uid');
+  if (!fs.existsSync(uidFile)) fs.writeFileSync(uidFile, crypto.randomBytes(12).toString('hex'));
+  const uid = fs.readFileSync(uidFile, 'utf8').trim();
+  const resultsDir = path.join(cfg.workDir, 'results');
+  const line = new Line({ now });
+  let cluster = null;
+  // an emergency stop asked by another PC (or this one): { uid, name, reason, until }
+  const emergencyFile = path.join(stateDir, 'emergency.json');
+  const noEmergency = path.join(stateDir, 'no-emergency');
+  const emergency = () => {
+    try {
+      const e = JSON.parse(fs.readFileSync(emergencyFile, 'utf8'));
+      return e.until > now() ? e : null;
+    } catch {
+      return null;
+    }
+  };
   let lends = [];
   try {
     lends = fs.readFileSync(lendsFile, 'utf8').split('\n').filter(Boolean).slice(-200).map((l) => JSON.parse(l));
@@ -226,6 +251,7 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = null
     if (c?.up) infoHash = await comfy.objectInfo().then((i) => i.hash).catch(() => null);
     return {
       id: cfg.id, version: VERSION, paused: paused(), busy: busy(), slots: cfg.slots, tags: cfg.tags,
+      uid, alwaysOn: cfg.alwaysOn, emergency: emergency(), line: line.length,
       gpu: c?.gpu ?? null, vramFreeMb: c?.vramFreeMb ?? null, cpu: cpu(), cards, comfy: comfy ? { up: !!c?.up, objectInfoHash: infoHash } : null,
       steps: Object.keys(cfg.steps), cacheBytes: cache.bytes(),
       ...(borrowSteps.length ? { borrowSteps } : {}),
@@ -242,11 +268,27 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = null
 
   /** Checks an item, places its inputs, and starts it. Problems the dispatcher should know at once throw here. */
   function start(body, me) {
-    const { id, kind } = body ?? {};
+    const { id } = body ?? {};
     if (!ID_RE.test(String(id ?? ''))) throw new HttpError(400, 'bad item id');
     if (items.has(id)) throw new HttpError(409, 'this item is already here');
+    // a piece of a cluster job runs as this PC's own copy of the ledger says, not as the asker says
+    let piece = null;
+    if (body.job !== undefined) {
+      const job = cluster.jobs.get(String(body.job));
+      if (!job?.local.direct || !cluster.member(job, me.uid) || !active(job)) throw new HttpError(403, 'this PC has no such job from its submitter');
+      const c = job.chunks.find((x) => itemId(job, x) === id);
+      if (!c || c.state !== 'queued') throw new HttpError(400, 'no such piece to make');
+      piece = { job: job.id, n: c.n, uid: job.uid };
+      body = { id, kind: c.payload.kind, type: c.payload.type, args: c.payload.args, workflow: c.payload.workflow, inputs: c.payload.inputs };
+    }
+    const { kind } = body;
+    const requester = piece?.uid ?? me.uid;
     if (paused()) throw new HttpError(409, 'paused', { busy: true });
-    if (busy() >= cfg.slots) throw new HttpError(409, 'all slots are busy', { busy: true });
+    const e = emergency();
+    // the owner's own hub is not held up; everything else waits for the emergency to pass
+    if (e && requester !== e.uid && !(me.legacy && !piece)) throw new HttpError(409, `stopped for an emergency of ${e.name}`, { busy: true });
+    const turn = line.take(piece?.job ?? me.id, cfg.slots - busy(), { local: piece ? piece.uid === uid : !!me.legacy });
+    if (turn !== true) throw new HttpError(409, 'all slots are busy', { busy: true, position: turn });
     const inputs = Array.isArray(body.inputs) ? body.inputs : [];
     for (const i of inputs) {
       if (!SHA_RE.test(String(i?.sha256 ?? ''))) throw new HttpError(400, 'an input has no valid sha256');
@@ -300,7 +342,7 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = null
     fs.mkdirSync(inDir, { recursive: true });
     fs.mkdirSync(outDir, { recursive: true });
     if (kind === 'step') for (const i of inputs) placeInput(cache.file(i.sha256), path.join(inDir, i.as));
-    const it = { id, kind, owner: me.id, state: 'running', started: Date.now(), ac: new AbortController(), outputs: [], written: [], copied: [], shas: inputs.map((i) => i.sha256) };
+    const it = { id, kind, owner: me.id, piece, requester, state: 'running', started: Date.now(), ac: new AbortController(), outputs: [], written: [], copied: [], shas: inputs.map((i) => i.sha256) };
     for (const s of it.shas) cache.pin(s);
     items.set(id, it);
     const what = `item ${id} (${kind}${kind === 'step' ? ` ${body.type}` : ''})`;
@@ -313,6 +355,13 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = null
           const f = path.join(outDir, n);
           return { name: n, size: fs.statSync(f).size, sha256: await hashFile(f) };
         }));
+        // results of a cluster job stay here until its submitter has them
+        if (piece) {
+          const to = pieceDir(piece.job, piece.n);
+          rmQuiet(to);
+          fs.mkdirSync(path.dirname(to), { recursive: true });
+          await moveDir(outDir, to);
+        }
         it.state = 'done';
       })
       .catch((e) => {
@@ -328,6 +377,23 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = null
         journal.add('item', `${done} after ${Math.round((it.ended - it.started) / 1000)}s`, by);
       });
     return { accepted: true };
+  }
+
+  const pieceDir = (job, n) => path.join(resultsDir, job, String(n));
+
+  // Windows refuses to rename a folder while anything still holds a file in it (a scanner reading what
+  // was just written): wait a moment, then copy instead.
+  async function moveDir(from, to) {
+    for (let i = 0; i < 10; i++) {
+      try {
+        return fs.renameSync(from, to);
+      } catch (e) {
+        if (!['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) throw e;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+    }
+    fs.cpSync(from, to, { recursive: true });
+    rmQuiet(from);
   }
 
   function placeInput(from, to) {
@@ -351,7 +417,7 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = null
     return true;
   }
 
-  const view = (it) => ({ id: it.id, kind: it.kind, state: it.state, error: it.error ?? null, retryable: !!it.retryable, outputs: it.outputs, tail: it.tail?.slice(-2000) ?? null, ms: (it.ended ?? Date.now()) - it.started });
+  const view = (it) => ({ preempted: !!it.preempted, id: it.id, kind: it.kind, state: it.state, error: it.error ?? null, retryable: !!it.retryable, outputs: it.outputs, tail: it.tail?.slice(-2000) ?? null, ms: (it.ended ?? Date.now()) - it.started });
 
   // The files are read on each request, so a changed token counts at once. A token sent with POST /token waits in
   // <tokenFile>.next: its first use makes it the token and retires the old one.
@@ -371,7 +437,9 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = null
   // a paired PC sees and stops only what it started itself
   const itemOf = (id, me) => {
     const it = items.get(id);
-    return it && (me.legacy || it.owner === me.id) ? it : null;
+    if (!it) return null;
+    // a member of the job may take over from whoever started the piece
+    return me.legacy || it.owner === me.id || (it.piece && cluster.member(cluster.jobs.get(it.piece.job), me.uid)) ? it : null;
   };
   const addressOf = (req) => String(req.socket.remoteAddress ?? '').replace(/^::ffff:/, '');
   const pausedBy = () => {
@@ -390,6 +458,46 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = null
       fs.rmSync(pauseFile, { force: true });
     }
     journal.add(on ? 'pause' : 'resume', on ? (cut ? 'paused now' : 'paused') : 'resumed', { peer: me?.id, login: me?.login });
+  }
+
+  /** Stops what others run here and puts the asker first. */
+  function setEmergency(me, reason) {
+    const why = String(reason ?? '').trim().slice(0, 200);
+    if (!why) throw new HttpError(400, 'an emergency needs its reason');
+    if (!me.legacy && fs.existsSync(noEmergency)) throw new HttpError(403, 'the owner of this PC takes no emergency stops');
+    const had = emergency();
+    if (had && had.uid !== me.uid && !me.legacy) throw new HttpError(409, `already stopped for ${had.name}`);
+    const e = { uid: me.uid, name: me.name ?? cfg.id, reason: why, until: now() + 3600_000 };
+    fs.writeFileSync(emergencyFile, JSON.stringify(e));
+    for (const it of items.values()) {
+      if (it.state !== 'running' || it.requester === me.uid) continue;
+      it.preempted = true;
+      it.ac.abort();
+    }
+    journal.add('emergency', why, { peer: me.id, login: me.login });
+    log(`emergency stop by ${e.name}: ${why}`);
+    return e;
+  }
+
+  function liftEmergency(me) {
+    const e = emergency();
+    if (e && !me.legacy && e.uid !== me.uid) throw new HttpError(403, 'only who asked, or the owner, lifts it');
+    fs.rmSync(emergencyFile, { force: true });
+    if (e) journal.add('emergency', 'lifted', { peer: me.id, login: me.login });
+    return { lifted: true };
+  }
+
+  /** The results of a piece kept here: the list, or one file. */
+  async function results(req, res, me, parts) {
+    const [, , job, , n, ...rest] = parts;
+    if (!ID_RE.test(job) || !/^\d{1,5}$/.test(n ?? '')) throw new HttpError(400, 'bad piece');
+    if (!me.legacy && !cluster.member(cluster.jobs.get(job), me.uid)) throw new HttpError(403, 'you are not in that job');
+    const dir = pieceDir(job, n);
+    if (!rest.length) return sendJson(res, 200, { files: await Promise.all(listFiles(dir).map(async (name) => ({ name, size: fs.statSync(path.join(dir, name)).size, sha256: await hashFile(path.join(dir, name)) }))) });
+    const f = inside(dir, rest.join('/'));
+    if (!f || !fs.existsSync(f) || !fs.statSync(f).isFile()) throw new HttpError(404, 'no such result');
+    res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': fs.statSync(f).size });
+    return fs.createReadStream(f).pipe(res);
   }
 
   /** What anyone on the tailnet may ask: that there is a worker here, and to be paired with it. */
@@ -414,8 +522,9 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = null
     try {
       const url = new URL(req.url, 'http://worker');
       if (await open(req, res, url)) return;
-      const me = authorised(bearer(req));
-      if (!me) throw new HttpError(401, 'token required');
+      const who = authorised(bearer(req));
+      if (!who) throw new HttpError(401, 'token required');
+      const me = { ...who, uid: who.legacy ? uid : peers.bind(who.id, req.headers['x-aihub-uid']) };
       const parts = url.pathname.split('/').filter(Boolean).map(decodeURIComponent);
       const m = req.method;
       if (m === 'GET' && url.pathname === '/health') {
@@ -445,6 +554,20 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = null
           return res.end();
         }
         if (m === 'PUT') return sendJson(res, 200, { stored: await cache.put(parts[1], req, Number(req.headers['content-length'])) });
+      }
+      if (parts[0] === 'cluster' && parts[1] === 'jobs') {
+        if (!me.uid) throw new HttpError(403, 'this PC does not know which one you are');
+        if (m === 'POST' && parts.length === 3) {
+          const body = await readJson(req);
+          if (body.id !== parts[2]) throw new HttpError(400, 'the job id does not match');
+          // this PC's own engine asks too: it already has the ledger
+          return sendJson(res, 200, cluster.receive(body, me.uid));
+        }
+        if (m === 'GET' && parts[3] === 'files' && parts.length >= 5) return await results(req, res, me, parts);
+      }
+      if (url.pathname === '/emergency' && (m === 'POST' || m === 'DELETE')) {
+        if (!me.uid) throw new HttpError(403, 'this PC does not know which one you are');
+        return sendJson(res, 200, m === 'POST' ? setEmergency(me, (await readJson(req, 4096)).reason) : liftEmergency(me));
       }
       if (m === 'POST' && url.pathname === '/items') return sendJson(res, 202, start(await readJson(req), me));
       if (parts[0] === 'items' && parts.length === 2) {
@@ -495,6 +618,11 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = null
   const port = server.address().port;
   await syncLender();
 
+  cluster = new Cluster({
+    dir: stateDir, uid, name: cfg.id, alwaysOn: cfg.alwaysOn, self: { url: `http://${cfg.listen}:${port}`, token: () => readToken(cfg.tokenFile) }, cache, resultsDir, env, log, now, ...clusterOptions,
+  });
+  const OWNER = { id: 'owner', legacy: true, uid, name: cfg.id };
+
   // What only the owner of this PC may do: used by the door below and by the local page (page.js)
   const owner = async (method, pathname, body = {}) => {
     const routes = {
@@ -504,6 +632,17 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = null
       'POST /refuse': () => peers.refuse(body.id),
       'GET /peers': () => ({ peers: peers.list() }),
       'GET /usage': async () => ({ usage: (await usage?.()) ?? null }),
+      'GET /cluster': () => ({ uid, peers: cluster.peers(), jobs: cluster.list(), found: cluster.found, pairing: Object.fromEntries(cluster.pairing), emergency: emergency(), emergencies: !fs.existsSync(noEmergency) }),
+      'POST /cluster/find': () => cluster.search(),
+      'POST /cluster/add': () => cluster.add(String(body.ip), { port: body.port }),
+      'POST /cluster/remove': () => cluster.remove(String(body.id)),
+      'POST /cluster/submit': () => cluster.submit(body.task, { base: body.base, outRoot: body.outRoot }),
+      'POST /cluster/job': () => cluster.control(String(body.id), body.action),
+      'POST /cluster/emergency': () => cluster.emergency(String(body.uid), body.reason),
+      'POST /cluster/lift': () => cluster.lift(String(body.uid)),
+      'POST /emergency': () => setEmergency(OWNER, body.reason),
+      'POST /emergency/lift': () => liftEmergency(OWNER),
+      'POST /emergency/allow': () => (body.on ? fs.rmSync(noEmergency, { force: true }) : fs.writeFileSync(noEmergency, ''), { emergencies: !!body.on }),
       'POST /revoke': () => peers.revoke(body.id),
       'GET /log': () => ({ lines: journal.read() }),
       'POST /pause': async () => (setPause(true, { now: body.now }), await syncLender(), { paused: true }),
@@ -521,7 +660,7 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = null
     try {
       if (!sameToken(bearer(req), adminToken)) throw new HttpError(401, 'token required');
       const { pathname } = new URL(req.url, 'http://admin');
-      const body = req.method === 'POST' ? await readJson(req, 4096) : {};
+      const body = req.method === 'POST' ? await readJson(req, 1024 * 1024) : {};
       sendJson(res, 200, await owner(req.method, pathname, body));
     } catch (e) {
       sendJson(res, e.status ?? 500, { error: e.message });
@@ -533,11 +672,11 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = null
   log(`aihub worker ${cfg.id} ${VERSION} on http://${cfg.listen}:${port} (${cfg.slots} slot${cfg.slots > 1 ? 's' : ''}; steps: ${Object.keys(cfg.steps).join(', ') || 'none'}; ComfyUI: ${comfy ? comfy.url : 'no'})`);
   return {
     port, url: `http://${cfg.listen}:${port}`, token,
-    lender, rpc, peers, owner,
+    lender, rpc, peers, owner, cluster, uid,
     close: () => new Promise((r) => {
       clearInterval(timer);
       awake?.set(false);
-      const lenders = [lender?.close(), rpc?.close()];
+      const lenders = [lender?.close(), rpc?.close(), cluster?.close()];
       for (const id of [...items.keys()]) remove(id);
       rmQuiet(adminFile);
       admin.closeAllConnections?.();

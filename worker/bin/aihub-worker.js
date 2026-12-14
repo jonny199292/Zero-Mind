@@ -12,6 +12,9 @@
 //   aihub-worker accept <id> | reject <id>   answer a request (the worker must be running)
 //   aihub-worker peers | revoke <id|name>    the PCs you accepted, and removing one
 //   aihub-worker offer [gpu|blender|comfy on|off] [--path p] [--json]   what this PC does for others (restart after)
+//   aihub-worker add <tailscale address>     ask that PC to take this one's jobs (its owner accepts)
+//   aihub-worker submit <task.json>          send a job to the cluster (docs/cluster.md)
+//   aihub-worker jobs | job pause|resume|cancel <id>
 //   aihub-worker log [--lines n]  who asked for what, and what was done (tokens are never written there)
 // --config <file> picks another worker.json (default: <data>/worker/worker.json).
 import { spawnSync } from 'node:child_process';
@@ -54,7 +57,7 @@ async function local(method, p) {
 }
 
 /** A call through the owner's door of the running worker (<dir>/admin.json). */
-async function owner(method, p, json) {
+async function owner(method, p, json, timeoutMs = 5000) {
   const dir = path.dirname(load().tokenFile);
   let door;
   try {
@@ -63,7 +66,7 @@ async function owner(method, p, json) {
     throw new Error('the worker is not running: aihub-worker start');
   }
   const r = await fetch(`http://127.0.0.1:${door.port}${p}`, {
-    method, headers: { authorization: `Bearer ${door.token}` }, body: json && JSON.stringify(json), signal: AbortSignal.timeout(5000),
+    method, headers: { authorization: `Bearer ${door.token}` }, body: json && JSON.stringify(json), signal: AbortSignal.timeout(timeoutMs),
   }).catch(() => {
     throw new Error('the worker is not running: aihub-worker start');
   });
@@ -128,6 +131,32 @@ async function main() {
     if (!o.root) throw new Error('usage: aihub-worker remove --root <the folder with Porneste.cmd>');
     return removeWorker({ root: path.resolve(o.root) });
   }
+  if (cmd === 'add') {
+    if (!sub) throw new Error('usage: aihub-worker add <tailscale address>');
+    const r = await owner('POST', '/cluster/add', { ip: sub }, 30_000);
+    console.log(`asked ${r.worker}. Code: ${r.code}. Its owner accepts there (waiting up to 10 minutes)...`);
+    for (;;) {
+      await new Promise((done) => setTimeout(done, 2000));
+      const p = (await owner('GET', '/cluster')).pairing[sub];
+      if (p.state === 'added') return console.log(`added: ${p.note}`);
+      if (p.state === 'failed') throw new Error(p.note);
+    }
+  }
+  if (cmd === 'submit') {
+    if (!sub) throw new Error('usage: aihub-worker submit <task.json>');
+    const taskFile = path.resolve(sub);
+    const r = await owner('POST', '/cluster/submit', { task: JSON.parse(fs.readFileSync(taskFile, 'utf8')), base: path.dirname(taskFile) }, 600_000);
+    return console.log(`job ${r.job}: ${r.pieces} piece(s) on ${r.pcs} PC(s); results come to ${r.out}`);
+  }
+  if (cmd === 'jobs') {
+    const { jobs } = await owner('GET', '/cluster');
+    for (const j of jobs) console.log(`${j.id}  ${j.state.padEnd(10)} ${j.done}/${j.total}  ${j.title}${j.mine ? '' : ` (from ${j.from})`}${j.note ? `  [${j.note}]` : ''}`);
+    return jobs.length ? undefined : console.log('no jobs');
+  }
+  if (cmd === 'job') {
+    const r = await owner('POST', '/cluster/job', { id: third, action: sub }, 60_000);
+    return console.log(`${r.id}: ${r.state}`);
+  }
   if (cmd === 'token') return console.log(tokenFrom(load().tokenFile, { create: false }));
   if (cmd === 'start') {
     const cfg = load();
@@ -187,7 +216,7 @@ async function main() {
     return;
   }
   if (cmd === 'gpu' && sub === 'setup') return gpuSetup(load());
-  throw new Error(`unknown command ${cmd} (run, init, start, pause, resume, status, token, requests, accept, reject, peers, revoke, offer, log, gpu setup)`);
+  throw new Error(`unknown command ${cmd} (run, remove, init, start, pause, resume, status, token, requests, accept, reject, peers, revoke, offer, add, submit, jobs, job, log, gpu setup)`);
 }
 
 main().catch((e) => {

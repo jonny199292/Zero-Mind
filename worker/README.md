@@ -12,6 +12,8 @@ Nu se instalează nimic.
 
 În arhivă sunt doar `node.exe` oficial de la Node.js, sursele din acest repo și fișierul `.cmd`. Ca să îl scoți, dublu-click pe `Sterge-tot.cmd` și scrii DA. Dacă antivirusul îl blochează, nu adăuga excepții fără să vorbești cu cel care ți l-a trimis.
 
+**Trimite și tu de lucru:** pe pagină, **Caută PC-uri** și **Adaugă** (celălalt te acceptă), apoi alegi un fișier `.blend` și cadrele. Rezultatele vin în `rezultate`. Ca lucrarea să meargă mai departe și cu PC-ul tău închis, celelalte PC-uri trebuie să se fi adăugat și între ele. **Urgență** oprește pentru o oră ce rulează pe un PC și te pune în față: numai când chiar nu se poate aștepta.
+
 **Atenție la placa video:** cât e bifată, o poate folosi orice dispozitiv pe care regulile Tailscale îl lasă să ajungă la tine, nu doar cei acceptați.
 
 **Actualizări:** se ia numai o versiune mai nouă, semnată cu cheia din arhivă. Implicit întreabă. Dacă versiunea nouă nu pornește, se întoarce la cea veche.

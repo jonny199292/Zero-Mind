@@ -151,6 +151,18 @@ export class Peers {
     return { id: peer.id, name: peer.name, login: peer.login };
   }
 
+  /** The name a peer goes by in cluster ledgers: the first one it gives stays, and no two peers share one. */
+  bind(id, uid) {
+    const list = this.#read();
+    const peer = list.find((p) => p.id === id);
+    if (!peer) return null;
+    if (peer.uid) return peer.uid;
+    if (!/^[\w-]{8,80}$/.test(String(uid ?? '')) || list.some((p) => p.uid === uid)) return null;
+    peer.uid = uid;
+    this.#write(list);
+    return uid;
+  }
+
   next(id, token) {
     const list = this.#read();
     const peer = list.find((p) => p.id === id);

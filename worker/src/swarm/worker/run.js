@@ -190,6 +190,22 @@ export async function runPortable({ root, app, open = openBrowser, print = conso
   };
   const pass = (key) => (body) => need().owner(...key.split(' '), body);
   const routes = {
+    'GET /cluster': async () => (worker ? worker.owner('GET', '/cluster') : null),
+    ...Object.fromEntries(['find', 'add', 'remove', 'job', 'emergency', 'lift'].map((k) => [`POST /cluster/${k}`, pass(`POST /cluster/${k}`)])),
+    'POST /emergency/lift': pass('POST /emergency/lift'),
+    'POST /emergency/allow': pass('POST /emergency/allow'),
+    // a Blender render sent to the cluster; the results come to <folder>/rezultate
+    'POST /cluster/render': async ({ file: scene, frames, size }) => {
+      const m = /^\s*(\d+)\s*(?:(?:-|\.\.)\s*(\d+))?\s*$/.exec(String(frames ?? ''));
+      if (!m) throw new HttpError(400, 'cadrele se scriu ca 1-240 sau 5');
+      const blend = String(scene ?? '').trim().replace(/^"|"$/g, '');
+      if (!/\.blend$/i.test(blend) || !fs.existsSync(blend)) throw new HttpError(400, 'scrie calea unui fisier .blend de pe acest PC');
+      const task = {
+        kind: 'step', title: path.basename(blend, path.extname(blend)),
+        step: { type: 'blender-render', args: { frames: `${m[1]}-${m[2] ?? m[1]}` }, split: { param: 'frames', size: Math.max(1, Math.trunc(Number(size) || 10)), sep: '..' }, inputs: [{ file: blend, as: 'scene.blend' }] },
+      };
+      return need().owner('POST', '/cluster/submit', { task, base: root, outRoot: path.join(root, 'rezultate') });
+    },
     'GET /usage': async () => (worker ? worker.owner('GET', '/usage') : { usage: null }),
     'GET /state': async () => ({
       version: VERSION, trouble, working, noTailscale, auto: fs.existsSync(autoFile), autostart: atSignIn?.get() ?? null, update: offered?.version ?? null,

@@ -11,12 +11,19 @@ const HTML = `<!doctype html>
 <header><h1>aihub worker</h1><p id="status">Se încarcă…</p>
 <div class="bar"><button id="pause" hidden>Pauză</button><button id="update" hidden></button><button id="stop">Oprește</button></div></header>
 <p id="error" role="alert" hidden></p>
+<section id="urgent" hidden><h2>Oprire de urgență</h2><p id="urgentText"></p><button id="urgentLift">Ridică oprirea</button></section>
 <section id="tailscale" hidden><h2>Tailscale</h2>
 <p>Ca să vă găsiți, îți trebuie <a href="https://tailscale.com/download/windows" target="_blank" rel="noreferrer">Tailscale</a>: instalează-l și intră în cont, sau lipește mai jos invitația primită.</p></section>
 <section id="invite" hidden><h2>Am o invitație</h2>
 <form id="joinForm"><input id="key" type="password" autocomplete="off" placeholder="tskey-auth-…"><button>Intră în rețea</button></form></section>
 <section><h2>Cereri</h2><table id="requests"></table></section>
 <section><h2>Prieteni</h2><table id="friends"></table></section>
+<section><h2>PC-urile la care trimit de lucru</h2>
+<table id="mine"></table><button id="find">Caută PC-uri</button><table id="found"></table></section>
+<section><h2>Lucrări</h2>
+<form id="render"><input id="blend" placeholder="calea fișierului .blend de pe acest PC"><input id="frames" placeholder="cadre: 1-240"><input id="chunk" placeholder="câte pe bucată: 10"><button>Trimite la randat</button></form>
+<small>Rezultatele ajung în folderul „rezultate” de lângă Porneste.cmd. Dacă închizi acest PC, celelalte continuă, dacă s-au adăugat și între ele.</small>
+<table id="jobs"></table></section>
 <section><h2>Ce ofer</h2>
 <label><input type="checkbox" id="gpu"> Placa video, pentru modele de limbaj (llama.cpp)</label>
 <small>Cât e bifată, o poate folosi orice dispozitiv pe care regulile Tailscale îl lasă să ajungă la tine, nu doar cei acceptați. Prima dată se descarcă llama.cpp.</small>
@@ -25,7 +32,8 @@ const HTML = `<!doctype html>
 <label><input type="checkbox" id="comfy"> ComfyUI</label>
 <input id="comfyPath" placeholder="folderul ComfyUI (cel cu input și output)"><small id="comfyNote"></small>
 <label><input type="checkbox" id="auto"> Actualizează singur, fără să întrebe</label>
-<label id="autostartRow" hidden><input type="checkbox" id="autostart"> Pornește odată cu Windows, cu fereastra minimizată</label></section>
+<label id="autostartRow" hidden><input type="checkbox" id="autostart"> Pornește odată cu Windows, cu fereastra minimizată</label>
+<label><input type="checkbox" id="emergencies"> Permite oprirea de urgență de către PC-urile acceptate (poți s-o ridici oricând)</label></section>
 <section><h2>Acest PC</h2><table id="usage"><tr><td>Se citește…</td></tr></table></section>
 <section><h2>Jurnal</h2><pre id="log"></pre></section>
 <script src="/app.js"></script></html>`;
@@ -35,7 +43,7 @@ body{max-width:760px;margin:0 auto;padding:16px}
 h1{margin:0;font-size:1.3em}h2{font-size:1.05em;margin:22px 0 6px}
 .bar{display:flex;gap:8px}button,input{font:inherit;padding:4px 10px}
 input:not([type=checkbox]){width:100%;box-sizing:border-box}
-form{display:flex;gap:8px}form button{white-space:nowrap}
+form{display:flex;gap:8px;flex-wrap:wrap}form button{white-space:nowrap}#render input:not(#blend){width:11em}
 label{display:block;margin-top:10px}small{display:block;opacity:.7;margin:2px 0 4px}
 table{width:100%;border-collapse:collapse}td{padding:4px 8px 4px 0;border-bottom:1px solid #8884}td:last-child:not(:first-child){text-align:right}
 pre{max-height:260px;overflow:auto;border:1px solid #8884;padding:8px;font-size:12px}
@@ -151,6 +159,42 @@ function client() {
   }
   use();
   setInterval(use, 5000);
+  const STATES = { running: 'lucrează', waiting: 'așteaptă', paused: 'pe pauză', done: 'gata', cancelled: 'anulată', 'ended with errors': 'gata, cu erori' };
+  const note = (s) => (s || '').replace(/^waiting for (.*?), place (\d+) in line$/, 'așteaptă la $1 (al $2-lea la rând)').replace(/^waiting for /, 'așteaptă la ').replace(/ went away$/, ' nu mai răspunde');
+  async function cluster() {
+    if (stopped) return;
+    const c = await call('GET', '/cluster').catch(() => null);
+    if (!c) return;
+    const e = c.emergency;
+    $('urgent').hidden = !e;
+    if (e) $('urgentText').textContent = e.name + ': ' + e.reason + ' (până la ' + new Date(e.until).toLocaleTimeString('ro-RO') + ')';
+    $('emergencies').checked = c.emergencies;
+    rows('mine', c.peers, (p) => [p.id, !p.up ? 'nu răspunde' : !p.uid ? 'versiune veche' : p.emergency ? 'urgență: ' + p.emergency.name : p.paused ? 'în pauză' : p.busy ? 'lucrează' + (p.line ? ', ' + p.line + ' la rând' : '') : 'liber', p.offers.join(', ')], [
+      ['Urgență', (p) => {
+        const reason = prompt('Oprește ce rulează pe ' + p.id + ' și trece tu în față, pentru o oră. Numai în caz de urgență. De ce?');
+        if (reason && reason.trim()) act('/cluster/emergency', { uid: p.uid, reason });
+      }],
+      ['Ridică', (p) => act('/cluster/lift', { uid: p.uid })],
+      ['Scoate', (p) => confirm('Scoți ' + p.id + '?') && act('/cluster/remove', { id: p.id })],
+    ], 'Niciun PC adăugat: apasă „Caută PC-uri”.');
+    const asking = Object.entries(c.pairing).filter(([, p]) => p.state !== 'added').map(([ip, p]) => ({ ip, id: p.worker, text: p.state === 'waiting' ? 'cod ' + p.code + ': acceptă pe acel PC' : p.note }));
+    const found = (c.found || []).filter((w) => !c.pairing[w.ip]).map((w) => ({ ip: w.ip, port: w.port, id: w.id, text: w.name, add: true }));
+    rows('found', asking.concat(found), (w) => [w.id, w.ip, w.text], c.found ? [['Adaugă', (w) => act('/cluster/add', { ip: w.ip, port: w.port })]] : [], c.found ? 'Niciun alt PC cu aihub găsit.' : '');
+    rows('jobs', c.jobs, (j) => [j.title + (j.mine ? '' : ' (de la ' + j.from + ')'), STATES[j.state] || j.state, j.done + ' din ' + j.total + (j.failed ? ', ' + j.failed + ' eșuate' : ''), j.on.length ? 'pe ' + j.on.join(', ') : note(j.note)], [
+      ['Pauză', (j) => act('/cluster/job', { id: j.id, action: 'pause' })],
+      ['Reia', (j) => act('/cluster/job', { id: j.id, action: 'resume' })],
+      ['Anulează', (j) => confirm('Anulezi „' + j.title + '”?') && act('/cluster/job', { id: j.id, action: 'cancel' })],
+    ], 'Nicio lucrare.');
+  }
+  cluster();
+  setInterval(cluster, 3000);
+  $('find').onclick = () => act('/cluster/find', {});
+  $('urgentLift').onclick = () => act('/emergency/lift', {});
+  $('emergencies').onchange = (e) => act('/emergency/allow', { on: e.target.checked });
+  $('render').onsubmit = (e) => {
+    e.preventDefault();
+    act('/cluster/render', { file: $('blend').value, frames: $('frames').value, size: $('chunk').value });
+  };
   for (const what of ['gpu', 'blender', 'comfy']) {
     $(what).onchange = (e) => act('/offer', { what, on: e.target.checked, path: ($(what + 'Path') || {}).value || undefined });
   }
