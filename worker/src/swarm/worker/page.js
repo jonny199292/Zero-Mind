@@ -28,6 +28,7 @@ const HTML = `<!doctype html>
 <label><input type="checkbox" id="wake"> Lasă PC-urile acceptate să mă trezească din somn (numai din aceeași rețea de acasă)</label></section>
 <section><h2>Lucrări</h2>
 <form id="render"><input id="blend" placeholder="calea fișierului .blend de pe acest PC"><input id="frames" placeholder="cadre: 1-240"><input id="chunk" placeholder="câte pe bucată: 10"><select id="split"><option value="">cadre întregi</option><option value="samples">un cadru, pe eșantioane</option><option value="tiles">un cadru, pe fâșii</option></select><button>Trimite la randat</button></form>
+<form id="rpr"><input id="rprFile" placeholder="scenă .rprs (RadeonProRender) de pe acest PC"><input id="rprSize" placeholder="mărime: 1280x720"><input id="rprSamples" placeholder="eșantioane: 256"><input id="rprParts" placeholder="părți: 8"><button>Randează pe cluster</button></form>
 <small>Rezultatele ajung în folderul „rezultate” de lângă Porneste.cmd. Dacă închizi acest PC, celelalte continuă, dacă s-au adăugat și între ele.</small>
 <table id="jobs"></table><figure id="live" hidden><img id="liveImg" alt="cadrul unit din părțile sosite"><figcaption id="liveText"></figcaption></figure></section>
 <section><h2>Ce ofer</h2>
@@ -35,6 +36,8 @@ const HTML = `<!doctype html>
 <small>Cât e bifată, o poate folosi orice dispozitiv pe care regulile Tailscale îl lasă să ajungă la tine, nu doar cei acceptați. Prima dată se descarcă llama.cpp.</small>
 <label><input type="checkbox" id="blender"> Randări Blender</label>
 <input id="blenderPath" placeholder="calea către blender.exe (gol: cel găsit)"><small id="blenderNote"></small>
+<label><input type="checkbox" id="rpr1"> RadeonProRender (alpha)</label>
+<input id="rpr1Path" placeholder="folderul randorului (cu rprframe.exe)"><small id="rpr1Note"></small>
 <label><input type="checkbox" id="comfy"> ComfyUI</label>
 <input id="comfyPath" placeholder="folderul ComfyUI (cel cu input și output)"><small id="comfyNote"></small>
 <label><input type="checkbox" id="auto"> Actualizează singur, fără să întrebe</label>
@@ -49,7 +52,7 @@ body{max-width:760px;margin:0 auto;padding:16px}
 h1{margin:0;font-size:1.3em}h2{font-size:1.05em;margin:22px 0 6px}
 .bar{display:flex;gap:8px}button,input{font:inherit;padding:4px 10px}
 input:not([type=checkbox]){width:100%;box-sizing:border-box}
-form{display:flex;gap:8px;flex-wrap:wrap}select{font:inherit;padding:4px}figure{margin:10px 0}figure img{max-width:100%;display:block}form button{white-space:nowrap}#render input:not(#blend){width:11em}
+form{display:flex;gap:8px;flex-wrap:wrap}select{font:inherit;padding:4px}figure{margin:10px 0}figure img{max-width:100%;display:block}form button{white-space:nowrap}#render input:not(#blend),#rpr input:not(#rprFile){width:11em}
 label{display:block;margin-top:10px}small{display:block;opacity:.7;margin:2px 0 4px}
 table{width:100%;border-collapse:collapse}td{padding:4px 8px 4px 0;border-bottom:1px solid #8884}td:last-child:not(:first-child){text-align:right}
 pre{max-height:260px;overflow:auto;border:1px solid #8884;padding:8px;font-size:12px}
@@ -133,7 +136,7 @@ function client() {
       ['Revocă', (p) => confirm('Scoți ' + p.name + '? Nu mai poate folosi PC-ul tău.') && act('/revoke', { id: p.id })],
     ], 'Niciun prieten încă.');
     const o = s.offers;
-    for (const id of ['gpu', 'blender', 'comfy', 'auto']) $(id).disabled = busy || !!s.working || (id !== 'auto' && !o);
+    for (const id of ['gpu', 'blender', 'rpr1', 'comfy', 'auto']) $(id).disabled = busy || !!s.working || (id !== 'auto' && !o);
     $('auto').checked = s.auto;
     $('autostartRow').hidden = s.autostart === null;
     if (!busy) $('autostart').checked = !!s.autostart;
@@ -141,6 +144,8 @@ function client() {
       $('gpu').checked = o.gpu;
       $('blender').checked = !!o.blender;
       $('comfy').checked = !!o.comfy;
+      $('rpr1').checked = !!o.rpr;
+      $('rpr1Note').textContent = o.rpr || 'Randează o dată o imagine mică ca să verifice placa.';
       $('blenderNote').textContent = o.blender || (o.blenderFound ? 'Găsit: ' + o.blenderFound : 'Blender nu a fost găsit: scrie calea.');
       $('comfyNote').textContent = o.comfy || 'Trebuie să fie pornit, pe 127.0.0.1:8188.';
     }
@@ -250,8 +255,12 @@ function client() {
     e.preventDefault();
     act('/cluster/render', { file: $('blend').value, frames: $('frames').value, size: $('chunk').value, split: $('split').value, parts: $('chunk').value });
   };
-  for (const what of ['gpu', 'blender', 'comfy']) {
-    $(what).onchange = (e) => act('/offer', { what, on: e.target.checked, path: ($(what + 'Path') || {}).value || undefined });
+  $('rpr').onsubmit = (e) => {
+    e.preventDefault();
+    act('/cluster/rpr', { file: $('rprFile').value, size: $('rprSize').value, samples: $('rprSamples').value, parts: $('rprParts').value });
+  };
+  for (const [what, id] of [['gpu', 'gpu'], ['blender', 'blender'], ['rpr', 'rpr1'], ['comfy', 'comfy']]) {
+    $(id).onchange = (e) => act('/offer', { what, on: e.target.checked, path: ($(id + 'Path') || {}).value || undefined });
   }
   $('auto').onchange = (e) => act('/auto', { on: e.target.checked });
   $('autostart').onchange = (e) => act('/autostart', { on: e.target.checked });

@@ -11,7 +11,7 @@
 //   aihub-worker requests         who asks to be paired with this PC, with the 6 digit code to compare
 //   aihub-worker accept <id> | reject <id>   answer a request (the worker must be running)
 //   aihub-worker peers | revoke <id|name>    the PCs you accepted, and removing one
-//   aihub-worker offer [gpu|blender|comfy on|off] [--path p] [--json]   what this PC does for others (restart after)
+//   aihub-worker offer [gpu|blender|comfy|rpr on|off] [--path p] [--json]   what this PC does for others (restart after)
 //   aihub-worker add <tailscale address>     ask that PC to take this one's jobs (its owner accepts)
 //   aihub-worker submit <task.json>          send a job to the cluster (docs/cluster.md)
 //   aihub-worker jobs | job pause|resume|cancel <id>
@@ -194,7 +194,7 @@ async function main() {
   }
   if (cmd === 'offer') {
     if (!fs.existsSync(file)) throw new Error(`no ${file}: run \`aihub-worker init\` first`);
-    if (sub && !['on', 'off'].includes(third)) throw new Error('usage: aihub-worker offer gpu|blender|comfy on|off [--path p]');
+    if (sub && !['on', 'off'].includes(third)) throw new Error('usage: aihub-worker offer gpu|blender|comfy|rpr on|off [--path p]');
     const state = sub ? await setOffer(file, sub, third === 'on', { path: o.path }) : offers(file);
     if (o.json) return console.log(JSON.stringify(state));
     console.log(`graphics card for models: ${state.gpu ? 'yes' : 'no'}`);

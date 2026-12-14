@@ -216,6 +216,18 @@ export async function runPortable({ root, app, open = openBrowser, print = conso
       };
       return need().owner('POST', '/cluster/submit', { task, base: root, outRoot: path.join(root, 'rezultate') });
     },
+    // one frame of a RadeonProRender scene: every PC renders all of it with its own seed, and they are added up
+    'POST /cluster/rpr': async ({ file: scene, size, samples, parts }) => {
+      const rprs = String(scene ?? '').trim().replace(/^"|"$/g, '');
+      if (!/\.rprs$/i.test(rprs) || !fs.existsSync(rprs)) throw new HttpError(400, 'scrie calea unui fisier .rprs de pe acest PC');
+      const m = /^\s*(\d{2,4})\s*[x×*]\s*(\d{2,4})\s*$/i.exec(String(size || '1280x720'));
+      if (!m) throw new HttpError(400, 'marimea se scrie ca 1280x720');
+      const n = Math.max(1, Math.min(64, Math.trunc(Number(parts)) || 8));
+      const each = Math.max(1, Math.min(99999, Math.ceil((Math.trunc(Number(samples)) || 256) / n)));
+      const title = path.basename(rprs, path.extname(rprs));
+      const task = { kind: 'step', title, step: { type: 'aihub-render', args: { width: m[1], height: m[2], samples: String(each) }, vary: { param: 'seed', values: Array.from({ length: n }, (_, k) => String(k + 1)) }, inputs: [{ file: rprs, as: 'scene.rprs' }] } };
+      return need().owner('POST', '/cluster/submit', { task, base: root, outRoot: path.join(root, 'rezultate') });
+    },
     'POST /cluster/preview': pass('GET /cluster/preview'),
     'POST /cluster/video': pass('POST /cluster/video'),
     'GET /usage': async () => (worker ? worker.owner('GET', '/usage') : { usage: null }),

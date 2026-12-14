@@ -51,6 +51,7 @@ import { BlobCache } from './cache.js';
 import { Comfy } from './comfy.js';
 import { APP, buildStep, stepProblems } from './steps.js';
 import { upgradeSteps } from './offer.js';
+import { joinParts as addParts } from './rpr/join.js';
 
 const GB = 1024 ** 3;
 const IDLE_FREE_MS = 5 * 60_000;
@@ -655,6 +656,7 @@ export async function startWorker({ cfg, sessionGraceMs = 5 * 60_000, log: print
 
   /** Puts the parts of a frame together with this PC's own Blender (blender/join.py). */
   async function joinParts(out, files, sceneSha) {
+    if (files.every((f) => f.endsWith('.rprpart'))) return addParts(out, files);
     const def = cfg.steps['blender-render'];
     if (!def) throw new Error('joining the parts needs Blender ticked on this PC');
     const dir = fs.mkdtempSync(path.join(cfg.workDir, 'join-'));

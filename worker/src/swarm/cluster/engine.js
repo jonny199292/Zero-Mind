@@ -21,6 +21,8 @@ const KEEP_MS = 7 * 24 * 3600_000;
 const bad = (m, status = 400) => Object.assign(new Error(m), { status });
 /** A piece that is one part of a Blender frame, not a whole one. */
 const isPart = (p) => p.type === 'blender-render' && p.args?.part !== undefined;
+// parts of a frame by seed (RadeonProRender): any PC with the step renders one, and they are added up here
+const isSeed = (p) => p.type === 'aihub-render' && p.args?.seed !== undefined;
 
 export class Cluster {
   /**
@@ -174,8 +176,9 @@ export class Cluster {
    */
   async submit(task, { base = process.cwd(), outRoot } = {}) {
     const t = expand(task, base);
-    const split = t.payloads.some(isPart);
-    if (split && !this.canSplit()) throw bad('a split frame is put together here: tick Blender renders on this PC');
+    const blender = t.payloads.some(isPart);
+    if (blender && !this.canSplit()) throw bad('a split frame is put together here: tick Blender renders on this PC');
+    const split = blender || t.payloads.some(isSeed);
     await this.#look();
     const hashes = new Map();
     for (const file of new Set(t.payloads.flatMap((p) => p.inputs.map((i) => i.file)))) hashes.set(file, await this.#store(file));
@@ -531,7 +534,7 @@ export class Cluster {
     const have = job.chunks.filter((c) => job.local.got[c.n] === c.epoch);
     const done = job.local.split.done ?? 0;
     if (!have.length || have.length === done) return;
-    const files = have.flatMap((c) => c.files.map((f) => path.join(job.local.out, `${String(c.n).padStart(4, '0')}_${f.name.replaceAll('/', '_')}`))).filter((f) => f.endsWith('.exr'));
+    const files = have.flatMap((c) => c.files.map((f) => path.join(job.local.out, `${String(c.n).padStart(4, '0')}_${f.name.replaceAll('/', '_')}`))).filter((f) => f.endsWith('.exr') || f.endsWith('.rprpart'));
     try {
       await this.join(path.join(job.local.out, 'cadru.png'), files, job.local.split.scene);
       job.local = { ...job.local, split: { ...job.local.split, done: have.length, error: null } };
