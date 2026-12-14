@@ -12,13 +12,18 @@ export const LUPINE_PORT = 14833;
 export const RELAY_PORT = 14834;
 const RESTART_AFTER_MS = 5000;
 
+/** Node says "spawn UNKNOWN" when Windows will not run a program at all. */
+export const startError = (e, platform = process.platform) => (platform === 'win32' && e.code === 'UNKNOWN'
+  ? 'Windows blocked the program, usually Smart App Control, which stops programs that are not signed (Event Viewer, CodeIntegrity)'
+  : e.message);
+
 export class Lender {
   /**
    * args/env: what the server is started with (Lupine takes its port from the environment).
    * probe({ logFile }): → { gpus: [{ name, totalMb, freeMb }] } once the server answers, else null.
    */
-  constructor({ exe, listen, port = RELAY_PORT, serverPort = LUPINE_PORT, args = [], env = { LUPINE_PORT: String(serverPort) }, probe, label = 'gpu', serverName = 'Lupine server', maxBorrowers, logFile, log = () => {}, now = Date.now, onSession }) {
-    Object.assign(this, { exe, listen, port, serverPort, args, env, label, serverName, maxBorrowers, logFile, log, now, onSession });
+  constructor({ exe, listen, port = RELAY_PORT, serverPort = LUPINE_PORT, args = [], env = { LUPINE_PORT: String(serverPort) }, probe, label = 'gpu', serverName = 'Lupine server', maxBorrowers, logFile, log = () => {}, now = Date.now, onSession, spawn: start = spawn }) {
+    Object.assign(this, { exe, listen, port, serverPort, args, env, label, serverName, maxBorrowers, logFile, log, now, onSession, spawn: start });
     this.total = { in: 0, out: 0 }; // bytes of relays already closed
     this.probe = probe ?? (async () => {
       const m = await readMetrics(`127.0.0.1:${serverPort}`, { timeoutMs: 1500 });
@@ -67,9 +72,15 @@ export class Lender {
     const script = /\.m?js$/i.test(this.exe); // a stand-in server in tests
     let child;
     try {
-      child = spawn(script ? process.execPath : this.exe, script ? [this.exe, ...this.args] : this.args, {
+      child = this.spawn(script ? process.execPath : this.exe, script ? [this.exe, ...this.args] : this.args, {
         env: { ...process.env, ...this.env }, stdio: ['ignore', out, out], windowsHide: true, detached: process.platform !== 'win32',
       });
+    } catch (e) {
+      // Windows refuses some programs before they exist as processes
+      this.failedAt = this.now();
+      this.problem = `${this.serverName} cannot start: ${startError(e)}`;
+      this.log(`${this.label}: ${this.problem}`);
+      return;
     } finally {
       fs.closeSync(out);
     }
@@ -80,7 +91,7 @@ export class Lender {
       this.problem = `${this.serverName} ${why} (see ${this.logFile})`;
       this.log(`${this.label}: ${this.problem}`);
     };
-    child.on('error', (e) => gone(`cannot start: ${e.message}`));
+    child.on('error', (e) => gone(`cannot start: ${startError(e)}`));
     child.on('exit', (code, sig) => gone(`exited with ${code ?? sig}`));
     this.child = child;
     this.problem = null;

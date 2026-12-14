@@ -71,7 +71,7 @@ export async function check({ source, publicKey }, current = VERSION) {
   return { version: m.version, sha256: file.sha256, size: file.size, source };
 }
 
-function flushTree(dir) {
+export function flushTree(dir) {
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
     const p = path.join(dir, e.name);
     if (e.isDirectory()) flushTree(p);

@@ -44,7 +44,25 @@ export const rpcDevices = (text) => [...String(text).matchAll(/^\s*(RPC\d+):/gm)
 /** This PC's own devices in the same output (Vulkan0, CUDA0…). */
 export const localDevices = (text) => [...String(text).matchAll(/^\s*((?!RPC)[A-Za-z]+\d+):/gm)].map((m) => m[1]);
 
+/** "all", "none" or a number of layers on the graphics cards → what -ngl takes. */
+export function gpuLayers(layers) {
+  if (layers === undefined || layers === null || layers === '' || layers === 'all') return '99';
+  if (layers === 'none') return '0';
+  if (!/^\d{1,3}$/.test(String(layers))) throw new Error('layers is all, none or a number');
+  return String(Number(layers));
+}
+
+/** A context length as -c takes it, or nothing for the model's own. */
+export function contextArgs(ctx) {
+  if (ctx === undefined || ctx === null || ctx === '') return [];
+  if (!/^\d{3,7}$/.test(String(ctx))) throw new Error('context is a number of tokens, 100 or more');
+  return ['-c', String(Number(ctx))];
+}
+
+/** Whether a model of this size goes into that much free card memory: the file plus room to work in. */
+export const fits = (bytes, freeMb) => bytes * 1.1 + 512 * 1048576 <= freeMb * 1048576;
+
 // --cors-origins: without it any web page open in a browser could use the model while it runs
-export function serverArgs({ model, port, addresses, devices, extra = [] }) {
-  return ['-m', model, '--host', '127.0.0.1', '--port', String(port), '--cors-origins', 'localhost', ...(addresses.length ? ['--rpc', addresses.join(',')] : []), '-ngl', '99', ...(devices?.length ? ['--device', devices.join(',')] : []), ...extra];
+export function serverArgs({ model, port, addresses, devices, ctx, layers, extra = [] }) {
+  return ['-m', model, '--host', '127.0.0.1', '--port', String(port), '--cors-origins', 'localhost', ...(addresses.length ? ['--rpc', addresses.join(',')] : []), '-ngl', gpuLayers(layers), ...contextArgs(ctx), ...(devices?.length ? ['--device', devices.join(',')] : []), ...extra];
 }

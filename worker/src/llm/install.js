@@ -6,6 +6,7 @@ import { platformKey } from '../gpu/pins.js';
 import { fetchPinned } from '../gpu/lupine.js';
 import { unzip } from '../gpu/zip.js';
 import { resolvePaths } from '../paths.js';
+import { flushTree } from '../swarm/worker/update.js';
 import { PINS, VERSION } from './pins.js';
 
 export const llamaDir = (env = process.env) => path.join(resolvePaths({ env }).dir, 'llm', 'llama', VERSION);
@@ -46,6 +47,7 @@ export async function install({ env = process.env, key = platformKey(), pins = P
     const r = run('tar', ['-xzf', file, '-C', tmp], { encoding: 'utf8', timeout: 300_000 });
     if (r.error || r.status !== 0) throw new Error(`tar: ${r.error?.message ?? r.stderr}`);
   }
+  flushTree(tmp); // on disk before it counts as installed: a PC that loses power keeps empty files otherwise
   const bin = path.join(base, 'bin');
   fs.rmSync(bin, { recursive: true, force: true });
   fs.renameSync(tmp, bin);
