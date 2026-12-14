@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// Builds AihubWorker.exe: packs the files the worker needs (found by following its imports), compiles
-// the C# program with them inside, and writes install.ps1 with the exe's sha256.
-//   node installer/build.js [--out <folder>] [--url <where the exe will be downloaded from>]
-import { spawnSync } from 'node:child_process';
+// Builds the portable worker: the files the worker needs (found by following its imports), the official
+// node.exe (pinned, checked by sha256) and Porneste.cmd, in one zip. There is no program of our own to
+// install: nothing is compiled.
+//   node installer/build.js [--out <folder>] [--cache <folder for the Node.js download>]
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -10,9 +10,38 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import zlib from 'node:zlib';
+import { unzip } from '../src/gpu/zip.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.dirname(here);
+const sha256 = (b) => crypto.createHash('sha256').update(b).digest('hex');
+
+export const NODE = { version: 'v26.15.0', sha256: '879421a4c4fc4c77a55c8e12ac1e1dadb3c4d4a52292d89d86a853468ba97f53' };
+
+/** node.exe and its LICENSE from the official zip, which is kept in cache and checked every time. */
+export async function nodeFiles(cache, { fetch: get = fetch } = {}) {
+  const name = `node-${NODE.version}-win-x64`;
+  const file = path.join(cache, `${name}.zip`);
+  const good = () => fs.existsSync(file) && sha256(fs.readFileSync(file)) === NODE.sha256;
+  if (!good()) {
+    const r = await get(`https://nodejs.org/dist/${NODE.version}/${name}.zip`);
+    if (!r.ok) throw new Error(`nodejs.org answered ${r.status}`);
+    fs.mkdirSync(cache, { recursive: true });
+    fs.writeFileSync(file, Buffer.from(await r.arrayBuffer()));
+    if (!good()) {
+      fs.rmSync(file, { force: true });
+      throw new Error('the Node.js fetched does not have the expected sha256: not used');
+    }
+  }
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'aihub-node-'));
+  try {
+    const wanted = ['node.exe', 'LICENSE'];
+    unzip(file, work, { only: (n) => wanted.some((w) => n === `${name}/${w}`) });
+    return Object.fromEntries(wanted.map((w) => [w, fs.readFileSync(path.join(work, name, w))]));
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+}
 
 /** The worker's program and everything it imports, plus package.json (it says these are modules). */
 export function workerFiles(base = root) {
@@ -26,13 +55,13 @@ export function workerFiles(base = root) {
   return [...seen, path.join(base, 'package.json')].map((f) => path.relative(base, f).split(path.sep).join('/')).sort();
 }
 
-/** A zip of those files. Fixed dates, so the same sources give the same bytes. */
+/** A zip of those files: names read from base, or [name, bytes]. Fixed dates, so the same sources give the same bytes. */
 export function zip(files, base = root) {
   const parts = [];
   const index = [];
   let offset = 0;
-  for (const name of files) {
-    const data = fs.readFileSync(path.join(base, name));
+  for (const entry_ of files) {
+    const [name, data] = Array.isArray(entry_) ? entry_ : [entry_, fs.readFileSync(path.join(base, entry_))];
     const packed = zlib.deflateRawSync(data, { level: 9 });
     const head = Buffer.alloc(30);
     head.writeUInt32LE(0x04034b50, 0);
@@ -62,38 +91,37 @@ export function zip(files, base = root) {
   return Buffer.concat([...parts, dir, end]);
 }
 
-/** publicKey "x.y" and source (an https address ending in /) switch updates on; files: a test's own payload. */
-export function build({ out = path.join(here, 'dist'), url = '', publicKey = '', source = '', version: as, files = workerFiles(), base = root } = {}) {
+const crlf = (name) => Buffer.from(fs.readFileSync(path.join(here, name), 'utf8').replace(/\r?\n/g, '\r\n'));
+
+/**
+ * Writes worker.zip (the program alone, what an update takes) and aihub-worker-<version>.zip (what a
+ * friend unpacks). publicKey "x.y" and source (an https address ending in /) switch updates on;
+ * node: {'node.exe', LICENSE} from nodeFiles(). version and files: a test's own.
+ */
+export function build({ out = path.join(here, 'dist'), publicKey = '', source = '', version: as, files = workerFiles(), base = root, node } = {}) {
+  if (!node) throw new Error('build needs node.exe: pass node: await nodeFiles(cache)');
   const version = as ?? JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version;
-  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'aihub-build-'));
-  try {
-    const payload = path.join(work, 'payload.zip');
-    fs.writeFileSync(payload, zip(files, base));
-    const extra = [];
-    for (const [name, text] of [['UpdatePub', publicKey], ['UpdateUrl', source]]) {
-      if (!text) continue;
-      fs.writeFileSync(path.join(work, name), text);
-      extra.push(`-p:${name}=${path.join(work, name)}`);
-    }
-    const dotnet = process.platform === 'win32' && fs.existsSync('C:\\Program Files\\dotnet\\dotnet.exe') ? 'C:\\Program Files\\dotnet\\dotnet.exe' : 'dotnet';
-    const r = spawnSync(dotnet, ['build', path.join(here, 'AihubWorker.csproj'), '-c', 'Release', '-nologo', '-o', path.join(work, 'out'),
-      `-p:Payload=${payload}`, `-p:Version=${version}`, `-p:BaseIntermediateOutputPath=${path.join(work, 'obj')}${path.sep}`, `-p:PathMap=${here}=/installer`, ...extra],
-    { encoding: 'utf8', env: { ...process.env, DOTNET_CLI_TELEMETRY_OPTOUT: '1', DOTNET_NOLOGO: '1' } });
-    if (r.error || r.status !== 0) throw new Error(`dotnet build failed:\n${r.error?.message ?? r.stdout.slice(-4000)}`);
-    fs.mkdirSync(out, { recursive: true });
-    const exe = path.join(out, 'AihubWorker.exe');
-    fs.copyFileSync(path.join(work, 'out', 'AihubWorker.exe'), exe);
-    const sha256 = crypto.createHash('sha256').update(fs.readFileSync(exe)).digest('hex');
-    const script = fs.readFileSync(path.join(here, 'install.ps1'), 'utf8').replace('__SHA256__', sha256).replace('__URL__', url);
-    fs.writeFileSync(path.join(out, 'install.ps1'), script);
-    return { exe, sha256, version, warnings: (/(\d+) Warning\(s\)/.exec(r.stdout) ?? [])[1] ?? '0' };
-  } finally {
-    fs.rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-  }
+  const app = files.map((f) => {
+    const data = fs.readFileSync(path.join(base, f));
+    return [f, as && f === 'src/version.js' ? Buffer.from(data.toString().replace(/VERSION = '[^']*'/, `VERSION = '${as}'`)) : data];
+  });
+  if (publicKey && source) app.push(['update.json', Buffer.from(JSON.stringify({ source, publicKey }, null, 2) + '\n')]);
+  const update = zip(app);
+  const full = zip([
+    ['CITESTE.txt', crlf('CITESTE.txt')], ['Porneste.cmd', crlf('Porneste.cmd')],
+    ...app.map(([n, d]) => [`app/${n}`, d]),
+    ...Object.entries(node).map(([n, d]) => [`node/${n}`, d]),
+  ]);
+  fs.mkdirSync(out, { recursive: true });
+  const name = `aihub-worker-${version}.zip`;
+  fs.writeFileSync(path.join(out, 'worker.zip'), update);
+  fs.writeFileSync(path.join(out, name), full);
+  return { out, version, name, sha256: sha256(full) };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const { values } = parseArgs({ options: { out: { type: 'string' }, url: { type: 'string' } } });
-  const r = build(values);
-  console.log(`AihubWorker ${r.version}: ${r.exe}\nsha256 ${r.sha256} (${r.warnings} warnings)`);
+  const { values } = parseArgs({ options: { out: { type: 'string' }, cache: { type: 'string' } } });
+  const node = await nodeFiles(path.resolve(values.cache ?? path.join(here, 'dist', 'cache')));
+  const r = build({ out: values.out, node });
+  console.log(`aihub worker ${r.version}: ${path.join(r.out, r.name)}\nsha256 ${r.sha256}`);
 }

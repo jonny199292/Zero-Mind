@@ -1,0 +1,9 @@
+aihub worker
+
+1. Dublu-click pe Porneste.cmd. Daca Windows intreaba, alege Run.
+2. Se deschide o pagina in browser. Daca nu, adresa e scrisa in fereastra neagra.
+3. Iti trebuie Tailscale (https://tailscale.com/download/windows), cu cont sau cu invitatia primita.
+4. Lasa fereastra neagra deschisa. Daca o inchizi, worker-ul se opreste.
+
+Nu se instaleaza nimic: tot ce scrie ramane in acest folder. Ca sa il scoti, opreste-l si sterge folderul.
+Daca antivirusul il blocheaza, nu adauga exceptii fara sa vorbesti cu cel care ti l-a trimis.

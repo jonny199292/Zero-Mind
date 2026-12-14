@@ -1,6 +1,6 @@
 // What the owner of a PC offers, switched on and off without editing worker.json by hand: the card
 // for models (llama.cpp RPC), Blender renders, and ComfyUI. Used by `aihub-worker offer` and by
-// AihubWorker.exe. A change counts after the worker restarts.
+// the worker's page (page.js). A change counts after the worker restarts.
 import fs from 'node:fs';
 import path from 'node:path';
 import { writeAtomic } from '../../jobs/checkpoint.js';

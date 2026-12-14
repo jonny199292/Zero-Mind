@@ -8,8 +8,8 @@ const WINDOWS = 'C:\\Program Files\\Tailscale\\tailscale.exe';
 const program = () => (process.platform === 'win32' && fs.existsSync(WINDOWS) ? WINDOWS : 'tailscale');
 
 /** What `tailscale <args>` printed. The whole of it, unchanged: it is JSON. */
-const output = (args) => new Promise((resolve, reject) => {
-  execFile(program(), args, { timeout: 8000, maxBuffer: 8 * 1024 * 1024, windowsHide: true }, (e, stdout, stderr) => {
+const output = (args, timeout = 8000) => new Promise((resolve, reject) => {
+  execFile(program(), args, { timeout, maxBuffer: 8 * 1024 * 1024, windowsHide: true }, (e, stdout, stderr) => {
     if (e?.code === 'ENOENT') return reject(new Error('Tailscale is not installed here'));
     if (e) return reject(new Error(`tailscale ${args[0]} failed: ${String(stderr).trim().split('\n').pop() || e.message}`));
     resolve(stdout);
@@ -30,6 +30,11 @@ export async function devices({ run = output } = {}) {
   return [{ ...s.Self, self: true }, ...Object.values(s.Peer ?? {})]
     .map((d) => ({ ip: ipv4(d.TailscaleIPs), name: String(d.HostName ?? ''), os: String(d.OS ?? ''), online: d.self ? true : Boolean(d.Online), self: Boolean(d.self) }))
     .filter((d) => d.ip);
+}
+
+/** Joins the network of whoever made this one-off key. The key goes in a file: a command line is readable by others. */
+export async function join(keyFile, { run = output } = {}) {
+  await run(['up', `--auth-key=file:${keyFile}`, '--timeout=30s'], 40_000);
 }
 
 /** The account and device name behind a Tailscale address, or null. */

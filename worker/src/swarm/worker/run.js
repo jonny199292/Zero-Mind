@@ -1,0 +1,221 @@
+// `aihub-worker run`: the worker of the portable folder (Porneste.cmd). Everything stays in that
+// folder. It starts the worker once Tailscale has an address, shows the owner's page in the browser,
+// and ends with 75 when a newer version waits to be started.
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { VERSION } from '../../version.js';
+import { HttpError, isLocal, isTailnet, tailnetAddress, tokenFrom, WORKER_PORT } from '../common.js';
+import { join } from '../pair/tailscale.js';
+import { offers, setOffer } from './offer.js';
+import { startPage } from './page.js';
+import { loadWorkerConfig, startWorker } from './server.js';
+import * as update from './update.js';
+
+export const RESTART = 75;
+const DAY = 24 * 3600_000;
+
+/** Writes a new worker.json and its token: nothing is offered until the owner says so. */
+export function initConfig(file, { listen, workDir, id, port = WORKER_PORT }) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const name = id ?? (process.env.COMPUTERNAME ?? process.env.HOSTNAME ?? 'worker').toLowerCase().replace(/[^\w-]/g, '-');
+  fs.writeFileSync(file, JSON.stringify({
+    id: name, listen, port, tokenFile: 'token', slots: 1, workDir, cacheMaxGb: 20, tags: [],
+    comfy: null,
+    steps: {},
+    _help: 'comfy: { "url": "http://127.0.0.1:8188", "inputDir": "<ComfyUI>/input", "outputDir": "<ComfyUI>/output" }. steps: see docs/swarm.md. Only what is listed here can run on this PC.',
+  }, null, 2) + '\n');
+  tokenFrom(path.join(path.dirname(file), 'token'));
+  return name;
+}
+
+export function openBrowser(url, { env = process.env, platform = process.platform, run = spawn } = {}) {
+  if (env.AIHUB_NO_BROWSER) return;
+  const child = platform === 'win32'
+    ? run('cmd.exe', ['/d', '/s', '/c', `start "" "${url}"`], { windowsVerbatimArguments: true, windowsHide: true, stdio: 'ignore' })
+    : run('xdg-open', [url], { stdio: 'ignore', detached: true });
+  child.on?.('error', () => {});
+  child.unref?.();
+}
+
+/** The page of a copy that already runs from this folder, or null. */
+async function running(pageFile) {
+  try {
+    const { port, token } = JSON.parse(fs.readFileSync(pageFile, 'utf8'));
+    const r = await fetch(`http://127.0.0.1:${port}/api/state`, { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(3000) });
+    return r.ok ? `http://127.0.0.1:${port}/#${token}` : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * root: the folder with Porneste.cmd; app: the folder of the running program. Returns a handle whose
+ * `done` resolves to the exit code, or {done} at once when this folder already runs.
+ */
+export async function runPortable({ root, app, open = openBrowser, print = console.log, address = tailnetAddress, port, every = 5000 }) {
+  const data = path.join(root, 'data');
+  const file = path.join(data, 'worker.json');
+  const pageFile = path.join(data, 'page.json');
+  const autoFile = path.join(data, 'auto-update');
+  fs.mkdirSync(data, { recursive: true });
+
+  const already = await running(pageFile);
+  if (already) {
+    print('Ruleaza deja: deschid pagina.');
+    open(already);
+    return { done: Promise.resolve(0) };
+  }
+
+  let worker = null;
+  let trouble = null;
+  let working = null;
+  let noTailscale = false;
+  let offered = null;
+  let checkedAt = 0;
+  let ended = false;
+  let finish;
+  const done = new Promise((r) => (finish = r));
+  const unconfirmed = () => fs.existsSync(path.join(data, 'unconfirmed'));
+  const confirm = () => update.confirm({ root, data, app });
+
+  // one change to the worker at a time
+  let queue = Promise.resolve();
+  const serial = (fn) => (queue = queue.then(fn, fn));
+
+  async function start() {
+    if (worker || ended) return;
+    const ip = address();
+    let cfg = fs.existsSync(file) ? loadWorkerConfig(file) : null;
+    const local = cfg && isLocal(cfg.cfg.listen);
+    noTailscale = !ip && !local;
+    if (noTailscale) {
+      trouble = 'Tailscale nu e conectat. Pornesc singur când e gata.';
+      return confirm(); // not the program's fault
+    }
+    if (!cfg) initConfig(file, { listen: ip, workDir: path.join(root, 'work'), ...(port !== undefined && { port }) });
+    else if (!local && isTailnet(cfg.cfg.listen) && cfg.cfg.listen !== ip) {
+      // another account or a new address: listen where this PC is now
+      fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), listen: ip }, null, 2) + '\n');
+    }
+    cfg = loadWorkerConfig(file);
+    if (cfg.problems.length) throw new Error(cfg.problems.join('; '));
+    worker = await startWorker({ cfg: cfg.cfg, log: (m) => print(`${new Date().toTimeString().slice(0, 8)} ${m}`) });
+    trouble = null;
+    confirm();
+  }
+
+  const stop = async () => {
+    const w = worker;
+    worker = null;
+    await w?.close();
+  };
+
+  async function end(code) {
+    if (ended) return;
+    ended = true;
+    clearInterval(timer);
+    await serial(stop);
+    fs.rmSync(pageFile, { force: true });
+    await page.close();
+    finish(code);
+  }
+  // the answer to the button goes out first
+  const later = (code) => setTimeout(() => end(code), 200);
+
+  async function apply() {
+    const s = update.updateSettings(app, data);
+    if (!s) return;
+    working = 'Descarc actualizarea…';
+    try {
+      const release = await update.check(s);
+      if (!release) return void (offered = null);
+      await update.install(release, { root, data, app });
+      print(`versiunea ${release.version} e pregatita: repornesc`);
+      later(RESTART);
+    } finally {
+      working = null;
+    }
+  }
+
+  async function look() {
+    const s = update.updateSettings(app, data);
+    if (!s || Date.now() - checkedAt < DAY) return;
+    checkedAt = Date.now();
+    try {
+      offered = await update.check(s);
+      if (offered) print(`exista versiunea ${offered.version}`);
+    } catch (e) {
+      print(`nu am putut cauta actualizari: ${e.message}`);
+    }
+  }
+
+  async function tick() {
+    if (ended || working) return;
+    try {
+      await serial(start);
+    } catch (e) {
+      trouble = `Worker-ul nu porneste: ${e.message}`;
+      print(trouble);
+      // a new version that cannot start: end, so that Porneste.cmd goes back to the old one
+      if (unconfirmed()) return end(1);
+    }
+    await look();
+    if (offered && fs.existsSync(autoFile) && !(worker && (await worker.owner('GET', '/state')).busy)) await apply().catch((e) => print(`actualizare: ${e.message}`));
+  }
+
+  const need = () => {
+    if (!worker) throw new HttpError(409, trouble ?? 'worker-ul nu ruleaza inca');
+    return worker;
+  };
+  const pass = (key) => (body) => need().owner(...key.split(' '), body);
+  const routes = {
+    'GET /state': async () => ({
+      version: VERSION, trouble, working, noTailscale, auto: fs.existsSync(autoFile), update: offered?.version ?? null,
+      worker: worker ? await worker.owner('GET', '/state') : null,
+      requests: worker ? (await worker.owner('GET', '/requests')).requests : [],
+      peers: worker ? (await worker.owner('GET', '/peers')).peers : [],
+      log: worker ? (await worker.owner('GET', '/log')).lines : [],
+      offers: fs.existsSync(file) ? offers(file) : null,
+    }),
+    ...Object.fromEntries(['POST /accept', 'POST /refuse', 'POST /revoke', 'POST /pause', 'POST /resume'].map((k) => [k, pass(k)])),
+    'POST /offer': async ({ what, on, path: folder }) => {
+      need();
+      working = what === 'gpu' && on ? 'Pregatesc (prima data se descarca llama.cpp)…' : 'Salvez…';
+      try {
+        await serial(async () => {
+          await setOffer(file, what, !!on, { path: typeof folder === 'string' && folder.trim() ? folder.trim() : undefined, env: process.env });
+          await stop();
+          await start();
+        });
+      } finally {
+        working = null;
+      }
+      return offers(file);
+    },
+    'POST /auto': ({ on }) => {
+      if (on) fs.writeFileSync(autoFile, '');
+      else fs.rmSync(autoFile, { force: true });
+    },
+    'POST /update': apply,
+    'POST /join': async ({ key }) => {
+      if (!/^tskey-auth-[A-Za-z0-9_-]+$/.test(String(key ?? ''))) throw new HttpError(400, 'invitatia incepe cu tskey-auth-');
+      const tmp = path.join(data, 'invite.tmp');
+      try {
+        fs.writeFileSync(tmp, key, { mode: 0o600 });
+        await join(tmp);
+      } finally {
+        fs.rmSync(tmp, { force: true });
+      }
+    },
+    'POST /stop': () => void later(0),
+  };
+
+  const page = await startPage({ routes });
+  fs.writeFileSync(pageFile, JSON.stringify({ port: page.port, token: page.token }), { mode: 0o600 });
+  const timer = setInterval(tick, every);
+  print(`aihub worker ${VERSION}\nPagina ta: ${page.url}\nLasa fereastra deschisa: daca o inchizi, worker-ul se opreste.`);
+  await tick();
+  if (!ended) open(page.url);
+  return { done, page, end, worker: () => worker };
+}

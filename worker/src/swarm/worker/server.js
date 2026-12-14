@@ -468,6 +468,24 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = gpuS
   const port = server.address().port;
   await syncLender();
 
+  // What only the owner of this PC may do: used by the door below and by the local page (page.js)
+  const owner = async (method, pathname, body = {}) => {
+    const routes = {
+      'GET /state': () => ({ id: cfg.id, version: VERSION, listen: cfg.listen, port, paused: paused(), busy: busy(), pairing: cfg.pairing }),
+      'GET /requests': () => ({ requests: peers.waiting() }),
+      'POST /accept': () => peers.accept(body.id),
+      'POST /refuse': () => peers.refuse(body.id),
+      'GET /peers': () => ({ peers: peers.list() }),
+      'POST /revoke': () => peers.revoke(body.id),
+      'GET /log': () => ({ lines: journal.read() }),
+      'POST /pause': async () => (setPause(true, { now: body.now }), await syncLender(), { paused: true }),
+      'POST /resume': async () => (setPause(false), await syncLender(), { paused: false }),
+    };
+    const route = routes[`${method} ${pathname}`];
+    if (!route) throw new HttpError(404, 'no such route');
+    return route();
+  };
+
   // The owner's door: on this PC only, with a secret made at each start (<dir>/admin.json). This is where
   // pairing requests are accepted: no peer can reach it.
   const adminToken = crypto.randomBytes(32).toString('hex');
@@ -476,20 +494,7 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = gpuS
       if (!sameToken(bearer(req), adminToken)) throw new HttpError(401, 'token required');
       const { pathname } = new URL(req.url, 'http://admin');
       const body = req.method === 'POST' ? await readJson(req, 4096) : {};
-      const routes = {
-        'GET /state': () => ({ id: cfg.id, version: VERSION, listen: cfg.listen, port, paused: paused(), busy: busy(), pairing: cfg.pairing }),
-        'GET /requests': () => ({ requests: peers.waiting() }),
-        'POST /accept': () => peers.accept(body.id),
-        'POST /refuse': () => peers.refuse(body.id),
-        'GET /peers': () => ({ peers: peers.list() }),
-        'POST /revoke': () => peers.revoke(body.id),
-        'GET /log': () => ({ lines: journal.read() }),
-        'POST /pause': async () => (setPause(true, { now: body.now }), await syncLender(), { paused: true }),
-        'POST /resume': async () => (setPause(false), await syncLender(), { paused: false }),
-      };
-      const route = routes[`${req.method} ${pathname}`];
-      if (!route) throw new HttpError(404, 'no such route');
-      sendJson(res, 200, await route());
+      sendJson(res, 200, await owner(req.method, pathname, body));
     } catch (e) {
       sendJson(res, e.status ?? 500, { error: e.message });
     }
@@ -500,7 +505,7 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = gpuS
   log(`aihub worker ${cfg.id} ${VERSION} on http://${cfg.listen}:${port} (${cfg.slots} slot${cfg.slots > 1 ? 's' : ''}; steps: ${Object.keys(cfg.steps).join(', ') || 'none'}; ComfyUI: ${comfy ? comfy.url : 'no'})`);
   return {
     port, url: `http://${cfg.listen}:${port}`, token,
-    lender, rpc, peers,
+    lender, rpc, peers, owner,
     close: () => new Promise((r) => {
       clearInterval(timer);
       const lenders = [lender?.close(), rpc?.close()];

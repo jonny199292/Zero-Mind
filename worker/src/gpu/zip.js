@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 
-export function unzip(file, to) {
+/** only: (name) => boolean, to take some of the entries. */
+export function unzip(file, to, { only } = {}) {
   const b = fs.readFileSync(file);
   let e = b.length - 22;
   while (e >= 0 && b.readUInt32LE(e) !== 0x06054b50) e--;
@@ -26,7 +27,7 @@ export function unzip(file, to) {
     p = next;
     const target = path.resolve(root, name);
     if (/(^|[\\/])\.\.([\\/]|$)/.test(name) || path.isAbsolute(name) || !target.startsWith(root + path.sep)) throw new Error(`${path.basename(file)}: unsafe name ${name}`);
-    if (name.endsWith('/')) continue;
+    if (name.endsWith('/') || (only && !only(name))) continue;
     if (method !== 0 && method !== 8) throw new Error(`${name}: compression method ${method} is not supported`);
     const data = local + 30 + b.readUInt16LE(local + 26) + b.readUInt16LE(local + 28);
     const raw = b.subarray(data, data + packed);

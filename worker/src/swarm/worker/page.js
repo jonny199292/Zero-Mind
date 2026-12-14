@@ -1,0 +1,196 @@
+// The owner's page of the portable worker: requests to accept, friends, what is offered, the log,
+// updates. It listens on 127.0.0.1 only. The page itself holds nothing; every call carries the secret
+// that is in the address's fragment (never sent to the server by the browser, never written to the log).
+import crypto from 'node:crypto';
+import http from 'node:http';
+import { bearer, HttpError, readJson, sameToken, sendJson } from '../common.js';
+
+const HTML = `<!doctype html>
+<html lang="ro"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>aihub worker</title><link rel="stylesheet" href="/app.css">
+<header><h1>aihub worker</h1><p id="status">Se încarcă…</p>
+<div class="bar"><button id="pause" hidden>Pauză</button><button id="update" hidden></button><button id="stop">Oprește</button></div></header>
+<p id="error" role="alert" hidden></p>
+<section id="tailscale" hidden><h2>Tailscale</h2>
+<p>Ca să vă găsiți, îți trebuie <a href="https://tailscale.com/download/windows" target="_blank" rel="noreferrer">Tailscale</a>: instalează-l și intră în cont, sau lipește mai jos invitația primită.</p></section>
+<section id="invite" hidden><h2>Am o invitație</h2>
+<form id="joinForm"><input id="key" type="password" autocomplete="off" placeholder="tskey-auth-…"><button>Intră în rețea</button></form></section>
+<section><h2>Cereri</h2><table id="requests"></table></section>
+<section><h2>Prieteni</h2><table id="friends"></table></section>
+<section><h2>Ce ofer</h2>
+<label><input type="checkbox" id="gpu"> Placa video, pentru modele de limbaj (llama.cpp)</label>
+<small>Cât e bifată, o poate folosi orice dispozitiv pe care regulile Tailscale îl lasă să ajungă la tine, nu doar cei acceptați. Prima dată se descarcă llama.cpp.</small>
+<label><input type="checkbox" id="blender"> Randări Blender</label>
+<input id="blenderPath" placeholder="calea către blender.exe (gol: cel găsit)"><small id="blenderNote"></small>
+<label><input type="checkbox" id="comfy"> ComfyUI</label>
+<input id="comfyPath" placeholder="folderul ComfyUI (cel cu input și output)"><small id="comfyNote"></small>
+<label><input type="checkbox" id="auto"> Actualizează singur, fără să întrebe</label></section>
+<section><h2>Jurnal</h2><pre id="log"></pre></section>
+<script src="/app.js"></script></html>`;
+
+const CSS = `:root{color-scheme:light dark;font:15px/1.45 "Segoe UI",system-ui,sans-serif}
+body{max-width:760px;margin:0 auto;padding:16px}
+h1{margin:0;font-size:1.3em}h2{font-size:1.05em;margin:22px 0 6px}
+.bar{display:flex;gap:8px}button,input{font:inherit;padding:4px 10px}
+input:not([type=checkbox]){width:100%;box-sizing:border-box}
+form{display:flex;gap:8px}form button{white-space:nowrap}
+label{display:block;margin-top:10px}small{display:block;opacity:.7;margin:2px 0 4px}
+table{width:100%;border-collapse:collapse}td{padding:4px 8px 4px 0;border-bottom:1px solid #8884}td:last-child:not(:first-child){text-align:right}
+pre{max-height:260px;overflow:auto;border:1px solid #8884;padding:8px;font-size:12px}
+#error{color:#c33}`;
+
+// runs in the browser: served as /app.js
+function client() {
+  const $ = (id) => document.getElementById(id);
+  const token = location.hash.slice(1);
+  let busy = false;
+  let stopped = false;
+  const show = (e) => {
+    $('error').textContent = e || '';
+    $('error').hidden = !e;
+  };
+  async function call(method, path, body) {
+    const r = await fetch('/api' + path, { method, headers: { authorization: 'Bearer ' + token }, body: body && JSON.stringify(body) });
+    const out = await r.json();
+    if (!r.ok) throw new Error(out.error);
+    return out;
+  }
+  const act = async (path, body) => {
+    try {
+      busy = true;
+      show('');
+      await call('POST', path, body);
+    } catch (e) {
+      show(e.message);
+    }
+    busy = false;
+    draw();
+  };
+  function rows(id, list, cells, buttons, none) {
+    const table = $(id);
+    const key = JSON.stringify(list);
+    if (table.dataset.key === key) return;
+    table.dataset.key = key;
+    table.textContent = '';
+    if (!list.length) table.insertRow().insertCell().textContent = none;
+    for (const item of list) {
+      const tr = table.insertRow();
+      for (const text of cells(item)) tr.insertCell().textContent = text;
+      const last = tr.insertCell();
+      for (const [label, run] of buttons) {
+        const b = document.createElement('button');
+        b.textContent = label;
+        b.onclick = () => run(item);
+        last.append(b, ' ');
+      }
+    }
+  }
+  async function draw() {
+    if (stopped) return;
+    let s;
+    try {
+      s = await call('GET', '/state');
+    } catch (e) {
+      $('status').textContent = 'Worker-ul nu răspunde. Pornește-l din nou cu Porneste.cmd.';
+      return;
+    }
+    const w = s.worker;
+    $('status').textContent = s.trouble || (s.working ? s.working : w ? (w.paused ? 'În pauză' : 'Pornit') + ' · ' + w.id + ' · ' + w.listen + ':' + w.port + (w.busy ? ' · lucrează' : '') : 'Pornește…') + ' · versiunea ' + s.version;
+    $('tailscale').hidden = !s.noTailscale;
+    $('invite').hidden = !s.noTailscale;
+    $('pause').hidden = !w;
+    $('pause').textContent = w && w.paused ? 'Reia' : 'Pauză';
+    $('pause').onclick = () => act(w && w.paused ? '/resume' : '/pause');
+    $('update').hidden = !s.update;
+    $('update').textContent = 'Actualizează la ' + s.update;
+    document.title = (s.requests.length ? '(' + s.requests.length + ') ' : '') + 'aihub worker';
+    rows('requests', s.requests, (r) => [r.code, r.name, r.login, r.ip], [
+      ['Accept', (r) => confirm('Codul ' + r.code + ' e același cu cel pe care îl vede ' + r.name + '?\n\nAcceptă numai dacă da. Va putea folosi ce ai bifat la „Ce ofer”.') && act('/accept', { id: r.id })],
+      ['Refuz', (r) => act('/refuse', { id: r.id })],
+    ], 'Nimeni nu cere nimic.');
+    rows('friends', s.peers, (p) => [p.name, p.login, 'din ' + p.paired.slice(0, 10)], [
+      ['Revocă', (p) => confirm('Scoți ' + p.name + '? Nu mai poate folosi PC-ul tău.') && act('/revoke', { id: p.id })],
+    ], 'Niciun prieten încă.');
+    const o = s.offers;
+    for (const id of ['gpu', 'blender', 'comfy', 'auto']) $(id).disabled = busy || !!s.working || (id !== 'auto' && !o);
+    $('auto').checked = s.auto;
+    if (o && !busy) {
+      $('gpu').checked = o.gpu;
+      $('blender').checked = !!o.blender;
+      $('comfy').checked = !!o.comfy;
+      $('blenderNote').textContent = o.blender || (o.blenderFound ? 'Găsit: ' + o.blenderFound : 'Blender nu a fost găsit: scrie calea.');
+      $('comfyNote').textContent = o.comfy || 'Trebuie să fie pornit, pe 127.0.0.1:8188.';
+    }
+    const text = s.log.map((l) => new Date(l.ts).toLocaleString('sv-SE') + '  ' + l.type + '  ' + (l.login ? l.login + ': ' : '') + l.text).reverse().join('\n');
+    if ($('log').textContent !== text) $('log').textContent = text;
+  }
+  for (const what of ['gpu', 'blender', 'comfy']) {
+    $(what).onchange = (e) => act('/offer', { what, on: e.target.checked, path: ($(what + 'Path') || {}).value || undefined });
+  }
+  $('auto').onchange = (e) => act('/auto', { on: e.target.checked });
+  $('update').onclick = () => act('/update');
+  $('stop').onclick = async () => {
+    if (!confirm('Oprești worker-ul?')) return;
+    await act('/stop');
+    stopped = true;
+    $('status').textContent = 'Oprit. Poți închide pagina.';
+  };
+  $('joinForm').onsubmit = (e) => {
+    e.preventDefault();
+    const key = $('key').value.trim();
+    $('key').value = '';
+    act('/join', { key });
+  };
+  draw();
+  setInterval(draw, 2000);
+}
+
+const FILES = {
+  '/': ['text/html', HTML],
+  '/app.css': ['text/css', CSS],
+  '/app.js': ['text/javascript', `(${client})();`],
+};
+
+/**
+ * Serves the page. routes: {'GET /state': fn, 'POST /x': fn(body)}. Returns {url, port, token, close}.
+ */
+export async function startPage({ routes, port = 0 }) {
+  const token = crypto.randomBytes(24).toString('hex');
+  let host;
+  const server = http.createServer(async (req, res) => {
+    res.setHeader('content-security-policy', "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'");
+    res.setHeader('x-content-type-options', 'nosniff');
+    res.setHeader('cache-control', 'no-store');
+    try {
+      // another name pointing here (DNS rebinding), or another site asking, gets nothing
+      if (req.headers.host !== host) throw new HttpError(403, 'wrong host');
+      if (req.headers.origin && req.headers.origin !== `http://${host}`) throw new HttpError(403, 'wrong origin');
+      const { pathname } = new URL(req.url, 'http://page');
+      const file = req.method === 'GET' && FILES[pathname];
+      if (file) {
+        res.writeHead(200, { 'content-type': `${file[0]}; charset=utf-8` });
+        return res.end(file[1]);
+      }
+      if (!sameToken(bearer(req), token)) throw new HttpError(401, 'token required');
+      const route = routes[`${req.method} ${pathname.replace(/^\/api/, '')}`];
+      if (!route || !pathname.startsWith('/api/')) throw new HttpError(404, 'no such route');
+      const body = req.method === 'POST' ? await readJson(req, 4096) : {};
+      sendJson(res, 200, (await route(body)) ?? {});
+    } catch (e) {
+      if (!res.headersSent) sendJson(res, e.status ?? 500, { error: e.message });
+      else res.destroy();
+    }
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, '127.0.0.1', resolve);
+  });
+  host = `127.0.0.1:${server.address().port}`;
+  return {
+    port: server.address().port, token, url: `http://${host}/#${token}`,
+    close: () => new Promise((r) => {
+      server.close(r);
+      server.closeAllConnections?.();
+    }),
+  };
+}

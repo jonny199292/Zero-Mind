@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // aihub-worker: the swarm worker on one PC. It runs only what its own worker.json allows.
+//   aihub-worker run --root <dir>  what Porneste.cmd starts: worker and owner's page, all kept in <dir>
 //   aihub-worker init --listen <tailscale address> [--work-dir D:/aihub-worker]   write worker.json and a token
 //   aihub-worker start            run it (Ctrl+C stops it)
 //   aihub-worker pause [--now] | resume   take no new items (for gaming), or take them again; --now also cuts GPU borrowers (Lupine and llama.cpp RPC)
@@ -15,6 +16,7 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { hasNvidiaDriver } from '../src/gpu/borrow.js';
 import { LUPINE_PORT, RELAY_PORT } from '../src/gpu/lender.js';
@@ -24,11 +26,12 @@ import { workerLog } from '../src/swarm/pair/log.js';
 import { Peers } from '../src/swarm/pair/peers.js';
 import { offers, setOffer } from '../src/swarm/worker/offer.js';
 import { isTailnet, tailnetAddress, tokenFrom, WORKER_PORT } from '../src/swarm/common.js';
+import { initConfig, runPortable } from '../src/swarm/worker/run.js';
 import { loadWorkerConfig, startWorker } from '../src/swarm/worker/server.js';
 
 const { values: o, positionals: [cmd, sub, third] } = parseArgs({
   allowPositionals: true, strict: false,
-  options: { config: { type: 'string' }, listen: { type: 'string' }, 'work-dir': { type: 'string' }, id: { type: 'string' }, now: { type: 'boolean' }, lines: { type: 'string' }, path: { type: 'string' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' } },
+  options: { config: { type: 'string' }, listen: { type: 'string' }, 'work-dir': { type: 'string' }, id: { type: 'string' }, now: { type: 'boolean' }, lines: { type: 'string' }, path: { type: 'string' }, root: { type: 'string' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' } },
 });
 const RULE = 'aihub: block Lupine port from the network';
 const file = path.resolve(o.config ?? path.join(resolvePaths().dir, 'worker', 'worker.json'));
@@ -100,18 +103,20 @@ async function main() {
     if (!listen || (!isTailnet(listen) && listen !== '127.0.0.1')) throw new Error('no Tailscale address found: connect Tailscale first, or pass --listen 100.x.y.z');
     const workDir = path.resolve(o['work-dir'] ?? path.join(path.dirname(file), 'work'));
     const id = o.id ?? (process.env.COMPUTERNAME ?? process.env.HOSTNAME ?? 'worker').toLowerCase().replace(/[^\w-]/g, '-');
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify({
-      id, listen, port: WORKER_PORT, tokenFile: 'token', slots: 1, workDir, cacheMaxGb: 20, tags: [],
-      comfy: null,
-      steps: {},
-      _help: 'comfy: { "url": "http://127.0.0.1:8188", "inputDir": "<ComfyUI>/input", "outputDir": "<ComfyUI>/output" }. steps: see docs/swarm.md. Only what is listed here can run on this PC.',
-    }, null, 2) + '\n');
-    tokenFrom(path.join(path.dirname(file), 'token'));
+    initConfig(file, { listen, workDir, id });
     console.log(`wrote ${file}\n  id ${id}, listening on ${listen}:${WORKER_PORT}, work folder ${workDir}`);
     console.log('next: add ComfyUI and step types to it if you want them, then `aihub-worker start`');
     console.log('to connect the other PC: it looks for this one (aihub swarm discover) and asks; you answer with `aihub-worker requests` and `accept`');
     return;
+  }
+  if (cmd === 'run') {
+    if (!o.root) throw new Error('usage: aihub-worker run --root <the folder with Porneste.cmd>');
+    const root = path.resolve(o.root);
+    // everything it writes and fetches stays in the folder
+    process.env.AIHUB_HOME = path.join(root, 'data');
+    const r = await runPortable({ root, app: path.dirname(path.dirname(fileURLToPath(import.meta.url))) });
+    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => r.end?.(0));
+    process.exit(await r.done);
   }
   if (cmd === 'token') return console.log(tokenFrom(load().tokenFile, { create: false }));
   if (cmd === 'start') {
@@ -172,7 +177,7 @@ async function main() {
     return;
   }
   if (cmd === 'gpu' && sub === 'setup') return gpuSetup(load());
-  throw new Error(`unknown command ${cmd} (init, start, pause, resume, status, token, requests, accept, reject, peers, revoke, offer, log, gpu setup)`);
+  throw new Error(`unknown command ${cmd} (run, init, start, pause, resume, status, token, requests, accept, reject, peers, revoke, offer, log, gpu setup)`);
 }
 
 main().catch((e) => {
