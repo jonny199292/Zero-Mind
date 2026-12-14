@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import zlib from 'node:zlib';
 import { unzip } from '../src/gpu/zip.js';
+import { REMOVE_CMD } from '../src/swarm/worker/remove.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.dirname(here);
@@ -108,7 +109,7 @@ export function build({ out = path.join(here, 'dist'), publicKey = '', source = 
   if (publicKey && source) app.push(['update.json', Buffer.from(JSON.stringify({ source, publicKey }, null, 2) + '\n')]);
   const update = zip(app);
   const full = zip([
-    ['CITESTE.txt', crlf('CITESTE.txt')], ['Porneste.cmd', crlf('Porneste.cmd')],
+    ['CITESTE.txt', crlf('CITESTE.txt')], ['Porneste.cmd', crlf('Porneste.cmd')], ['Sterge-tot.cmd', Buffer.from(REMOVE_CMD)],
     ...app.map(([n, d]) => [`app/${n}`, d]),
     ...Object.entries(node).map(([n, d]) => [`node/${n}`, d]),
   ]);

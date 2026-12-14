@@ -23,12 +23,12 @@ async function json(args, run) {
 
 const ipv4 = (list) => (list ?? []).find((ip) => isTailnet(ip)) ?? null;
 
-/** This PC and the devices Tailscale knows: {ip, name, os, online, self}. */
+/** This PC and the devices Tailscale knows: {ip, name, os, online, self, path: 'direct' | 'relay x' | ''}. */
 export async function devices({ run = output } = {}) {
   const s = await json(['status', '--json'], run);
   if (s.BackendState && s.BackendState !== 'Running') throw new Error(`Tailscale is not connected (${s.BackendState})`);
   return [{ ...s.Self, self: true }, ...Object.values(s.Peer ?? {})]
-    .map((d) => ({ ip: ipv4(d.TailscaleIPs), name: String(d.HostName ?? ''), os: String(d.OS ?? ''), online: d.self ? true : Boolean(d.Online), self: Boolean(d.self) }))
+    .map((d) => ({ ip: ipv4(d.TailscaleIPs), name: String(d.HostName ?? ''), os: String(d.OS ?? ''), online: d.self ? true : Boolean(d.Online), self: Boolean(d.self), path: d.CurAddr ? 'direct' : d.Active && d.Relay ? `relay ${d.Relay}` : '' }))
     .filter((d) => d.ip);
 }
 

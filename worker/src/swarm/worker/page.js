@@ -26,6 +26,7 @@ const HTML = `<!doctype html>
 <input id="comfyPath" placeholder="folderul ComfyUI (cel cu input și output)"><small id="comfyNote"></small>
 <label><input type="checkbox" id="auto"> Actualizează singur, fără să întrebe</label>
 <label id="autostartRow" hidden><input type="checkbox" id="autostart"> Pornește odată cu Windows, cu fereastra minimizată</label></section>
+<section><h2>Acest PC</h2><table id="usage"><tr><td>Se citește…</td></tr></table></section>
 <section><h2>Jurnal</h2><pre id="log"></pre></section>
 <script src="/app.js"></script></html>`;
 
@@ -127,6 +128,29 @@ function client() {
     const text = s.log.map((l) => new Date(l.ts).toLocaleString('sv-SE') + '  ' + l.type + '  ' + (l.login ? l.login + ': ' : '') + l.text).reverse().join('\n');
     if ($('log').textContent !== text) $('log').textContent = text;
   }
+  const gb = (mb) => (mb === null || mb === undefined ? '–' : (mb / 1024).toFixed(1) + ' GB');
+  const speed = (kbs) => (kbs === null || kbs === undefined ? '–' : (kbs / 1024).toFixed(1) + ' MB/s');
+  // reading the PC starts a program: only while the page is looked at
+  async function use() {
+    if (stopped || document.visibilityState !== 'visible') return;
+    const u = await call('GET', '/usage').then((r) => r.usage, () => null);
+    if (!u || !u.cpu) return;
+    const lines = [
+      ['Procesor', (u.cpu.busyPct === null ? '–' : u.cpu.busyPct + '%') + ' din ' + u.cpu.cores + ' fire'],
+      ['Memorie', gb(u.ram.freeMb) + ' libere din ' + gb(u.ram.totalMb)],
+      ['Disc', gb(u.disk.freeMb) + ' liberi din ' + gb(u.disk.totalMb) + ' · citește ' + speed(u.disk.readKBs) + ' · scrie ' + speed(u.disk.writeKBs)],
+      ['Rețea', u.net ? 'primește ' + speed(u.net.downKBs) + ' · trimite ' + speed(u.net.upKBs) + ' (prin Tailscale ' + speed(u.net.tailDownKBs) + ' / ' + speed(u.net.tailUpKBs) + ')' : '–'],
+      ...u.gpus.map((g) => ['Placa', g.name + ' · ' + (g.usedMb === null ? gb(g.totalMb) : gb(g.totalMb - g.usedMb) + ' libere din ' + gb(g.totalMb) + (g.utilPct === null ? '' : ' · ' + g.utilPct + '%'))]),
+    ];
+    const table = $('usage');
+    table.textContent = '';
+    for (const line of lines) {
+      const tr = table.insertRow();
+      for (const text of line) tr.insertCell().textContent = text;
+    }
+  }
+  use();
+  setInterval(use, 5000);
   for (const what of ['gpu', 'blender', 'comfy']) {
     $(what).onchange = (e) => act('/offer', { what, on: e.target.checked, path: ($(what + 'Path') || {}).value || undefined });
   }

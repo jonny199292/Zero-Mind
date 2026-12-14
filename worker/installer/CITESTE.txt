@@ -5,7 +5,8 @@ aihub worker
 3. Iti trebuie Tailscale (https://tailscale.com/download/windows), cu cont sau cu invitatia primita.
 4. Lasa fereastra neagra deschisa. Daca o inchizi, worker-ul se opreste.
 
-Nu se instaleaza nimic: tot ce scrie ramane in acest folder. Ca sa il scoti, opreste-l si sterge folderul.
-Daca bifezi pe pagina "Porneste odata cu Windows", apare un singur fisier in plus, aihub-worker.cmd, in
-folderul Startup al tau (Win+R, shell:startup). Debifeaza inainte sa stergi folderul.
+Nu se instaleaza nimic: tot ce scrie ramane in acest folder. Daca bifezi pe pagina "Porneste odata cu
+Windows", apare un singur fisier in plus, aihub-worker.cmd, in folderul Startup al tau.
+Ca sa il scoti de tot: dublu-click pe Sterge-tot.cmd si scrie DA. Opreste worker-ul, il scoate din
+pornirea Windows si sterge programul, setarile si modelele. Tailscale se dezinstaleaza separat.
 Daca antivirusul il blocheaza, nu adauga exceptii fara sa vorbesti cu cel care ti l-a trimis.

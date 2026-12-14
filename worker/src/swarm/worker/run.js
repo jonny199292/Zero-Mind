@@ -9,7 +9,9 @@ import { HttpError, isLocal, isTailnet, tailnetAddress, tokenFrom, WORKER_PORT }
 import { join, refusal } from '../pair/tailscale.js';
 import { offers, setOffer } from './offer.js';
 import { startPage } from './page.js';
+import { REMOVE_CMD } from './remove.js';
 import { loadWorkerConfig, startWorker } from './server.js';
+import { autostart, startupDir } from './startup.js';
 import * as update from './update.js';
 
 export const RESTART = 75;
@@ -38,30 +40,6 @@ export function openBrowser(url, { env = process.env, platform = process.platfor
   child.unref?.();
 }
 
-/** The user's Startup folder: what Windows runs at sign-in. Null elsewhere. */
-function startupDir({ env = process.env, platform = process.platform } = {}) {
-  return platform === 'win32' && env.APPDATA ? path.join(env.APPDATA, 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup') : null;
-}
-
-/** "Start with Windows": one small script in `dir` that opens this folder's Porneste.cmd minimized. */
-export function autostart(dir, root) {
-  const file = path.join(dir, 'aihub-worker.cmd');
-  const text = [
-    '@echo off',
-    'rem aihub worker: starts at sign-in. Untick it on the worker page, or delete this file.',
-    'chcp 65001 >nul',
-    `cd /d "${path.resolve(root).replaceAll('%', '%%')}" || exit /b`,
-    'set AIHUB_NO_BROWSER=1',
-    'start "aihub worker" /min cmd /d /c .\\Porneste.cmd',
-    '',
-  ].join('\r\n');
-  return {
-    // only when it points here: a moved folder shows as unticked
-    get: () => fs.existsSync(file) && fs.readFileSync(file, 'utf8') === text,
-    set: (on) => (on ? fs.writeFileSync(file, text) : fs.rmSync(file, { force: true })),
-  };
-}
-
 /** The page of a copy that already runs from this folder, or null. */
 async function running(pageFile) {
   try {
@@ -84,6 +62,9 @@ export async function runPortable({ root, app, open = openBrowser, print = conso
   const autoFile = path.join(data, 'auto-update');
   fs.mkdirSync(data, { recursive: true });
   const atSignIn = startup ? autostart(startup, root) : null;
+  // a folder unpacked before this existed, then updated, gets the "remove all" script too
+  const remover = path.join(root, 'Sterge-tot.cmd');
+  if (fs.existsSync(path.join(root, 'Porneste.cmd')) && (!fs.existsSync(remover) || fs.readFileSync(remover, 'utf8') !== REMOVE_CMD)) fs.writeFileSync(remover, REMOVE_CMD);
 
   const already = await running(pageFile);
   if (already) {
@@ -209,6 +190,7 @@ export async function runPortable({ root, app, open = openBrowser, print = conso
   };
   const pass = (key) => (body) => need().owner(...key.split(' '), body);
   const routes = {
+    'GET /usage': async () => (worker ? worker.owner('GET', '/usage') : { usage: null }),
     'GET /state': async () => ({
       version: VERSION, trouble, working, noTailscale, auto: fs.existsSync(autoFile), autostart: atSignIn?.get() ?? null, update: offered?.version ?? null,
       worker: worker ? await worker.owner('GET', '/state') : null,

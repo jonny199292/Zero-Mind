@@ -14,13 +14,13 @@ export function parseSmiLoad(text) {
 }
 
 // WMI's class names are the same in every language of Windows (typeperf's counter names are not)
-export const WIN_QUERY = [
+export const WIN_PARTS = [
   "$ErrorActionPreference='SilentlyContinue'",
   '$m=@(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory | Select-Object Name,DedicatedUsage)',
   '$e=@(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine | Where-Object { $_.UtilizationPercentage -gt 0 } | Select-Object Name,UtilizationPercentage)',
   "$c=@(Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0*' | Where-Object { $_.'HardwareInformation.qwMemorySize' } | ForEach-Object { @{ name=$_.DriverDesc; bytes=$_.'HardwareInformation.qwMemorySize' } })",
-  '@{mem=$m;eng=$e;cards=$c} | ConvertTo-Json -Compress -Depth 3',
-].join('; ');
+];
+export const WIN_QUERY = [...WIN_PARTS, '@{mem=$m;eng=$e;cards=$c} | ConvertTo-Json -Compress -Depth 3'].join('; ');
 
 /**
  * The counters are per adapter id (luid) and carry no card name, so this reports one card: the one with the most

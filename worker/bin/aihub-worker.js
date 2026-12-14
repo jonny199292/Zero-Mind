@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // aihub-worker: the swarm worker on one PC. It runs only what its own worker.json allows.
 //   aihub-worker run --root <dir>  what Porneste.cmd starts: worker and owner's page, all kept in <dir>
+//   aihub-worker remove --root <dir>   what Sterge-tot.cmd runs: stops it and deletes what it made there
 //   aihub-worker init --listen <tailscale address> [--work-dir D:/aihub-worker]   write worker.json and a token
 //   aihub-worker start            run it (Ctrl+C stops it)
 //   aihub-worker pause [--now] | resume   take no new items (for gaming), or take them again; --now also cuts GPU borrowers (Lupine and llama.cpp RPC)
@@ -27,6 +28,7 @@ import { resolvePaths } from '../src/paths.js';
 import { workerLog } from '../src/swarm/pair/log.js';
 import { Peers } from '../src/swarm/pair/peers.js';
 import { offers, setOffer } from '../src/swarm/worker/offer.js';
+import { removeWorker } from '../src/swarm/worker/remove.js';
 import { isTailnet, tailnetAddress, tokenFrom, WORKER_PORT } from '../src/swarm/common.js';
 import { initConfig, runPortable } from '../src/swarm/worker/run.js';
 import { loadWorkerConfig, startWorker } from '../src/swarm/worker/server.js';
@@ -121,6 +123,10 @@ async function main() {
     const r = await runPortable({ root, app: path.dirname(path.dirname(fileURLToPath(import.meta.url))), awake: keepAwake({ log: console.log }) });
     for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => r.end?.(0));
     process.exit(await r.done);
+  }
+  if (cmd === 'remove') {
+    if (!o.root) throw new Error('usage: aihub-worker remove --root <the folder with Porneste.cmd>');
+    return removeWorker({ root: path.resolve(o.root) });
   }
   if (cmd === 'token') return console.log(tokenFrom(load().tokenFile, { create: false }));
   if (cmd === 'start') {

@@ -26,7 +26,6 @@ import { runProcess } from '../../adapters/run.js';
 import { borrowEnv } from '../../gpu/borrow.js';
 import { exposedNotice, otherFirewall } from '../../gpu/firewall.js';
 import { Lender, LUPINE_PORT, RELAY_PORT } from '../../gpu/lender.js';
-import { gpuSampler } from '../../gpu/stats.js';
 import { installed } from '../../gpu/lupine.js';
 import { dedicatedCards } from '../../llm/borrow.js';
 import { installed as llama, probeRpc } from '../../llm/install.js';
@@ -36,6 +35,7 @@ import { VERSION } from '../../version.js';
 import { workerLog } from '../pair/log.js';
 import { PairError, Peers, PROTO } from '../pair/peers.js';
 import { whois as tailscaleWhois } from '../pair/tailscale.js';
+import { usageSampler } from '../usage.js';
 import { bearer, hashFile, HttpError, ID_RE, inside, isLocal, isPrivate, isTailnet, listFiles, NAME_RE, readJson, readToken, sameToken, sendJson, SHA_RE, tokenFrom, WORKER_PORT } from '../common.js';
 import { BlobCache } from './cache.js';
 import { Comfy } from './comfy.js';
@@ -101,7 +101,7 @@ const printed = (exe) => new Promise((resolve) => {
   }
 });
 
-export async function startWorker({ cfg, log: print = () => {}, sampleGpu = gpuSampler(), whois = tailscaleWhois, now = Date.now, firewall = otherFirewall, awake = null }) {
+export async function startWorker({ cfg, log: print = () => {}, sampleGpu = null, usage = sampleGpu ? null : usageSampler({ dir: cfg.workDir }), whois = tailscaleWhois, now = Date.now, firewall = otherFirewall, awake = null }) {
   const token = tokenFrom(cfg.tokenFile);
   // peers, the log and the owner's local door live next to the token
   const stateDir = path.dirname(cfg.tokenFile);
@@ -200,7 +200,8 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = gpuS
     if (load?.length) cards = load.map((c) => ({ name: c.name, totalMb: c.totalMb, freeMb: c.totalMb !== null && c.usedMb !== null ? c.totalMb - c.usedMb : null }));
     return load;
   };
-  Promise.resolve(sampleGpu()).then(noteCards, () => {});
+  const readCards = async (u) => (sampleGpu ? sampleGpu() : u?.gpus ?? []);
+  Promise.resolve(usage?.()).then(readCards).then(noteCards).catch(() => {});
 
   // stats: the graphics card's load and the lending history, for the GPU page (a sample starts a program, so only on request)
   // the last lines of what the lent servers wrote, for the GPU page's Debug
@@ -220,6 +221,7 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = gpuS
 
   async function health({ stats = false, debug = false } = {}) {
     const c = comfy ? await comfy.stats() : null;
+    const u = stats ? await usage?.() : null;
     let infoHash = null;
     if (c?.up) infoHash = await comfy.objectInfo().then((i) => i.hash).catch(() => null);
     return {
@@ -230,7 +232,7 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = gpuS
       ...(lender ? { lend: { ...(await lender.health()), serverPort: cfg.gpu.serverPort } } : {}),
       ...(rpc ? { rpc: await rpc.health() } : {}),
       ...(debug ? { logs: { ...(rpc ? { rpc: tail('rpc.log') } : {}), ...(lender ? { lupine: tail('lupine.log') } : {}) } } : {}),
-      ...(stats ? { load: noteCards(await sampleGpu()), lends: lends.slice(-20), ...(cfg.magnitude ? { magnitude: await magnitudeSummary(cfg.magnitude) } : {}) } : {}),
+      ...(stats ? { load: noteCards(await readCards(u)), ...(u?.cpu ? { usage: u } : {}), lends: lends.slice(-20), ...(cfg.magnitude ? { magnitude: await magnitudeSummary(cfg.magnitude) } : {}) } : {}),
     };
   }
 
@@ -501,6 +503,7 @@ export async function startWorker({ cfg, log: print = () => {}, sampleGpu = gpuS
       'POST /accept': () => peers.accept(body.id),
       'POST /refuse': () => peers.refuse(body.id),
       'GET /peers': () => ({ peers: peers.list() }),
+      'GET /usage': async () => ({ usage: (await usage?.()) ?? null }),
       'POST /revoke': () => peers.revoke(body.id),
       'GET /log': () => ({ lines: journal.read() }),
       'POST /pause': async () => (setPause(true, { now: body.now }), await syncLender(), { paused: true }),
