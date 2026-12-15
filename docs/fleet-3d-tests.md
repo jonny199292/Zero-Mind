@@ -25,7 +25,9 @@ Right result: about 4,000 to 7,000 voxels. About 1,000 voxels: flat planks inste
 Lessons:
 - `--no-fa` (FlashAttention off) is the speed fix on the RX 5700 XT. It matches a llama.cpp discussion saying Vulkan FlashAttention is only good on NVIDIA with `coopmat2`; elsewhere the work falls to a slow path.
 - On the RX 580 no flag gave the crate. The voxel count alone is not proof of a good shape: look at the model from two fixed angles.
-- Capabilities printed by ggml: RTX 3070 `fp16 1, shared memory 49152, int dot 1, coopmat2`; RX 5700 XT `fp16 1, shared 32768, int dot 0, no matrix cores`. Polaris has no fast FP16 and no int8 dot product (from public sources, not measured here).
+- 3D on the processor of the RX 580 PC (a Xeon): stage 3 took about 235 s per step, so roughly 47 minutes for 12 steps; stopped at 15 minutes with no result. Not practical.
+- Capabilities printed by ggml (RX 580: `fp16 0, warp size 64, shared 32768, int dot 0, no matrix cores`, the only card without fp16. Warp size 64 is not the cause: the RX 9070 XT also reports warp 64 (`fp16 1, int dot 1, KHR_coopmat`) and gives a right crate. A missing fp16 path is the remaining difference, not proven):
+  Earlier list: RTX 3070 `fp16 1, shared memory 49152, int dot 1, coopmat2`; RX 5700 XT `fp16 1, shared 32768, int dot 0, no matrix cores`. Polaris has no fast FP16 and no int8 dot product (from public sources, not measured here).
 
 ## 2D: KoboldCpp, Stable Diffusion 1.5, 512x512, 20 steps, Euler, seeds 11/22/33/44
 The server listens on 127.0.0.1 only. The first picture includes warm-up.
@@ -35,9 +37,21 @@ The server listens on 127.0.0.1 only. The first picture includes warm-up.
 | RTX 3070 | 8 s | 18 (first), then 5.3 | 3.8 GB |
 | RX 5700 XT | 16 s | 10.7 (first), then 9.4 | 2.3 GB |
 | Ryzen integrated graphics (aborted after one picture) | 16 s | about 138 (6.9 s per step) | n/a |
-| RX 580 | not done yet | | |
+| RX 580 | 11 s | 30 (first), then 27.7 | 2.0 GB |
+| RX 9070 XT | 15 s | 6 (first), then 3.1 | 4.5 GB |
 
-Open: KoboldCpp against ComfyUI on the same settings; RX 580 and the RX 9070 XT.
+The RX 580 picture is almost the same as the RTX 3070 one (same prompt and seed): Vulkan gives correct results for Stable Diffusion on Polaris, so the wrong 3D shape is specific to the `trellis.cpp` kernels, not to the card as a whole.
+
+KoboldCpp against ComfyUI, same prompt, seeds, 512x512, 20 steps, Euler (seconds per image after warm-up, +-0.5 s for ComfyUI):
+
+| Card | KoboldCpp (Vulkan) | ComfyUI | ComfyUI backend | Faster |
+|---|---|---|---|---|
+| RX 9070 XT | 3.1 | 1.5 | ROCm | ComfyUI, 2.1x |
+| RTX 3070 | 5.3 | 3.0 | CUDA | ComfyUI, 1.8x |
+| RX 5700 XT | 9.4 | 15.1 | DirectML | KoboldCpp, 1.6x |
+| RX 580 | 27.7 | 40.9 | DirectML | KoboldCpp, 1.5x |
+
+Where ComfyUI has a native backend (ROCm, CUDA) it wins; where it only has DirectML, KoboldCpp on Vulkan is about 1.5x faster and uses far less video memory (2.0-2.3 GB against 7+ GB, the ComfyUI figure includes memory DirectML reserves). The two programs make different noise for the same seed, so speed is compared, not pixels.
 
 ## What the hub lacked for workers (read from its docs and code)
 1. Workers are not linked to the shared memory or the relay. The swarm logs only "batch sent"; results, card and timing are lost. Planned: the dispatcher writes outcomes with the worker's name.
